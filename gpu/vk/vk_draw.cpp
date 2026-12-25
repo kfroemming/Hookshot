@@ -3168,7 +3168,8 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
             full = build_graphics(*job->p, job->s, job->at, job->topo);
         }
         if (full) {
-            job->e->pipeline = full;
+            const VkPipeline prev = job->e->pipeline.exchange(full, std::memory_order_acq_rel);
+            if (prev && prev != full) pipeline_retire_replaced(prev);
         } else if (job->e->pipeline.load(std::memory_order_acquire)) {
             // (hookshot, deliberate) a full build that failed, or that the driver faulted on, leaves a quick pipeline (no optimizer)
             // the entry's for the session: its draws are drawn with it, where without one they would be left out (SKIP_HERE)
@@ -11111,9 +11112,9 @@ size_t res_pipelines_used() {
     return res_used.size();
 }
 /// RX_VK_CS_MODULE_DROP: a compute program's shader module is let go once its pipeline is made (nothing reads it after: the
-/// dispatch builds from it only while compute_pipeline is null). The driver keeps each module's SPIR-V; 0: kept, as before
+/// dispatch builds from it only while compute_pipeline is null, and Intel's owed optimized build keeps it until done).
 bool cs_module_drop() {
-    static const bool v = env_on("RX_VK_CS_MODULE_DROP");   // (off by default here: =1 on)
+    static const bool v = env_on_or("RX_VK_CS_MODULE_DROP", 1);
     return v;
 }
 std::atomic<int64_t> cs_modules_dropped{0};
@@ -11130,12 +11131,46 @@ void res_pipeline_counts(size_t* graphics, size_t* used, int64_t* modules_droppe
 }
 void cs_module_release(Program& p) {
     if (!cs_module_drop() || !p.compute || !std::atomic_ref<VkPipeline>(p.compute_pipeline).load(std::memory_order_acquire) ||
-        p.stages.empty() || !p.stages[0].module)
+        p.optimize_owed.load(std::memory_order_acquire) || p.stages.empty() || !p.stages[0].module)
         return;
     vkDestroyShaderModule(dev.device, p.stages[0].module, nullptr);
     p.stages[0].module = VK_NULL_HANDLE;
     cs_modules_dropped++;
 }
+// ---- replaced graphics pipelines retired once active recordings and the GPU pass them ----
+namespace {
+struct RetiredPipe {
+    VkPipeline pipe = VK_NULL_HANDLE;
+    uint64_t seen_frame = 0;
+    uint64_t after = 0;
+};
+std::mutex retired_pipes_mu;
+std::vector<RetiredPipe> retired_pipes;
+}  // namespace
+void pipeline_retire_replaced(VkPipeline pipe) {
+    if (!pipe) return;
+    std::lock_guard lk(retired_pipes_mu);
+    retired_pipes.push_back({pipe, texture_frame_no(), 0});
+}
+void pipelines_reap_frame() {
+    std::vector<VkPipeline> ready;
+    {
+        std::lock_guard lk(retired_pipes_mu);
+        if (retired_pipes.empty()) return;
+        const uint64_t frame = texture_frame_no();
+        const uint64_t retire_val = vk_retirement_value();
+        const uint64_t completed = vk_timeline_completed();
+        size_t keep = 0;
+        for (RetiredPipe& r : retired_pipes) {
+            if (!r.after && frame > r.seen_frame) r.after = retire_val;
+            if (r.after && r.after <= completed) ready.push_back(r.pipe);
+            else retired_pipes[keep++] = r;
+        }
+        retired_pipes.resize(keep);
+    }
+    for (VkPipeline pl : ready) reap([pl] { vkDestroyPipeline(dev.device, pl, nullptr); });
+}
+// ---- END_REPLACED_PIPES
 
 bool precompile_wanted() {
 #if defined(HOOKSHOT_RELEASE)
@@ -12450,6 +12485,7 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
                 if (!pre->abandoned) {
                     std::atomic_ref<VkPipeline>(p.compute_pipeline).store(made, std::memory_order_release);
                     if (made && quick) p.optimize_owed.store(true, std::memory_order_release);
+                    else if (made) cs_module_release(p);
                 } else if (made) vkDestroyPipeline(dev.device, made, nullptr);   // (the game went on: it builds its own)
             } else if (i < computes.size() + fallbacks.size()) {
                 // (a program a draw is already building is left to it: compute_state, as in fallback_pipelines_ready)
@@ -13174,6 +13210,7 @@ void compute_optimize(Program& q) {
         return;
     }
     q.compute_optimized.store(made, std::memory_order_release);
+    cs_module_release(q);
     pcache_built_since_save++;
     st_pipelines++;
     const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -13339,6 +13376,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
                     }
                     if (const VkPipeline c = compute_pipeline_cached(q, true)) {
                         std::atomic_ref<VkPipeline>(q.compute_pipeline).store(c, std::memory_order_release);
+                        cs_module_release(q);
                         st_pipelines++;
                         // (from a cache: the play caches say which, create_cached; before play, the start's, as below)
                         made_how->store(use_counters.made_how ? use_counters.made_how : 2, std::memory_order_relaxed);
@@ -13361,6 +13399,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
                 } else {
                     std::atomic_ref<VkPipeline>(q.compute_pipeline).store(made, std::memory_order_release);
                     if (quick) jobs_push_serial([job] { compute_optimize(const_cast<Program&>(*job)); });
+                    else cs_module_release(q);
                 }
                 const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
                 if (ms >= 200)
@@ -13377,6 +13416,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
             if (use.on && !on_worker) use.pipeline_made(cached ? 2 : 3);
             if (cached) {
                 std::atomic_ref<VkPipeline>(p.compute_pipeline).store(cached, std::memory_order_release);
+                cs_module_release(p);
                 st_pipelines++;
                 p.compute_state.store(2, std::memory_order_release);
             } else {
@@ -13888,6 +13928,23 @@ void pipeline_cache_play() {
 #if defined(__GLIBC__)
         if (dropped_modules) malloc_trim(0);
 #endif
+    }
+#elif defined(_WIN32)
+    if (!env_on("HOOKSHOT_PREPARE_ONLY") && !prepare_left_workers()) {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof ms;
+        uint64_t total_bytes = 0, over = 0;
+        if (GlobalMemoryStatusEx(&ms)) {
+            total_bytes = ms.ullTotalPhys;
+            const uint64_t commit_res = linux_pressure::commit_reserve(getenv("RX_VK_COMMIT_RESERVE_MB"));
+            if (commit_res && ms.ullAvailPageFile < commit_res) over = commit_res - ms.ullAvailPageFile;
+        }
+        if (linux_pressure::should_drop_modules(total_bytes, over, getenv("RX_VK_KEEP_MODULES"), getenv("RX_VK_DROP_MODULES"))) {
+            const size_t dropped_modules = program_cache_drop_modules();
+            if (dropped_modules)
+                logf("vk: programs: %zu shader modules let go after the precompile (RX_VK_KEEP_MODULES=1 keeps them)",
+                     dropped_modules);
+        }
     }
 #endif
 }

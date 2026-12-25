@@ -240,6 +240,7 @@ void load_work(LoadJob& job) {
                 if (const VkPipeline pl = source.compute(*p)) {
                     p->compute_pipeline = pl;
                     p->compute_state.store(2, std::memory_order_release);
+                    cs_module_release(*p);
                     census.load_computes++;
                 } else {
                     census.load_computes_cold++;   // (its first dispatch asks again, and compiles on a worker: as before)

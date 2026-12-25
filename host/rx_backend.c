@@ -439,6 +439,8 @@ static void flush_early(void) {
 
 /* dll: hookshot_vk.dll (hookshot_vk.so on Linux), the Vulkan back end: one export */
 static int preparing_shaders;   /* (hookshot) rx_prepare_shaders: no window, no box when the renderer is missing */
+static void (*vk_pool_flags_fn)(uint64_t, uint64_t, uint32_t);
+static void (*vk_pool_finalized_fn)(uint64_t, uint64_t);
 static const MkwVkRenderer *load_vulkan(const char *dll) {
     char path[MAX_PATH];
     const DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
@@ -491,6 +493,8 @@ static const MkwVkRenderer *load_vulkan(const char *dll) {
         hos_log("rx: mkwvk_init version mismatch (%u vs %u): nothing is drawn", r->version, MKWVK_API_VERSION);
         return NULL;
     }
+    vk_pool_flags_fn = (void (*)(uint64_t, uint64_t, uint32_t))(void *)GetProcAddress(m, "mkwvk_pool_flags");
+    vk_pool_finalized_fn = (void (*)(uint64_t, uint64_t))(void *)GetProcAddress(m, "mkwvk_pool_finalized");
     return r;
 }
 
@@ -615,6 +619,8 @@ static void forward(const early_call *c) {
         vk ? vk->nvn_write_texels(&c->t, c->level, c->layer0, &c->r, c->data, c->row, c->img)
            : wgr_nvn_write_texels(&c->t, c->level, c->layer0, &c->r, c->data, c->row, c->img);
         break;
+    case 6: if (vk && vk_pool_flags_fn) vk_pool_flags_fn(c->row, c->img, c->level); break;
+    case 7: if (vk && vk_pool_finalized_fn) vk_pool_finalized_fn(c->row, c->img); break;
     }
 }
 void rx_nvn_register_texture(int id, const nvn_tex *t, const nvn_view *v) {
@@ -756,4 +762,20 @@ void rx_nvn_vmap_changing(uint64_t gpu, uint64_t size) {
 }
 void rx_nvn_pool_created(uint64_t gpu, uint64_t size) {
     if (vk && vk->nvn_pool_created) vk->nvn_pool_created(gpu, size);
+}
+void rx_nvn_pool_flags(uint64_t gpu, uint64_t size, uint32_t flags) {
+    if (!started) {
+        early_call c = {6, 0};
+        c.row = gpu, c.img = size, c.level = flags;
+        if (keep_early(&c)) return;
+    }
+    if (vk && vk_pool_flags_fn) vk_pool_flags_fn(gpu, size, flags);
+}
+void rx_nvn_pool_finalized(uint64_t gpu, uint64_t size) {
+    if (!started) {
+        early_call c = {7, 0};
+        c.row = gpu, c.img = size;
+        if (keep_early(&c)) return;
+    }
+    if (vk && vk_pool_finalized_fn) vk_pool_finalized_fn(gpu, size);
 }

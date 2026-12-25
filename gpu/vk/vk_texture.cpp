@@ -3287,6 +3287,20 @@ void park_drop_oldest_locked() {
     parked.erase(oldest);
     st_park_dropped++;
 }
+void park_clear() {
+    if (!st_parked.load(std::memory_order_relaxed)) return;
+    std::vector<std::pair<VkBuffer, VmaAllocation>> drop;
+    {
+        std::lock_guard lk(parked_mu);
+        if (parked.empty()) return;
+        drop.reserve(parked.size());
+        for (auto& kv : parked) drop.push_back({kv.second.buf, kv.second.alloc});
+        st_park_dropped += (int64_t)parked.size();
+        parked.clear();
+        parked_bytes = 0;
+    }
+    for (const auto& [b, a] : drop) reap([b, a] { destroy_buffer(b, a); });
+}
 /// The texture's image copied into system memory before its eviction; false when it is not one that can be (then it goes as before)
 bool park_texture(const Texture& t, uint64_t frame) {
     const uint64_t cap = park_cap();
@@ -6548,6 +6562,7 @@ void texture_frame(uint64_t completed) {
         return;
     }
     uint64_t used = 0, allowed = 0, block_free = 0;
+    vram_budget_tick();
     const bool known = vram_usage(&used, &allowed, &block_free);
     // (hookshot) RX_VK_VRAM_MB=<MB> for a test, else the one rule by what the driver allows at the first look: texture_budget.h.
     // No menu row or Quality preset sets it
@@ -6734,6 +6749,7 @@ void texture_frame(uint64_t completed) {
                      (unsigned long long)(total_bytes >> 20));
             }
         }
+        if (headroom_known && commit_free < reserve) park_clear();
     }
     // (hookshot) and Linux's memory pressure (MemAvailable and SwapFree in /proc/meminfo, linux_pressure.h): on a 16 GB Steam
     // Deck OLED, guest shmem (5.6-6.0 GB), renderer anon (~3.9 GB) and VMA blocks share the same RAM while RADV's device-heap
@@ -6771,6 +6787,7 @@ void texture_frame(uint64_t completed) {
                 linux_pressed = hold.active;
                 if (hold.active && !was_active) linux_entered_pressure = true;
                 if (hold.active) {
+                    park_clear();
                     const bool igpu = dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
                     if (igpu) {
                         budget = std::min(budget, held);

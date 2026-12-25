@@ -237,7 +237,13 @@ int hos_regions(uint64_t (*out)[2], int cap) {
    made meanwhile; a region made since is not a gap, so a range freed and handed out again keeps its pages. Returns the bytes
    given back */
 uint64_t hos_region_release_gaps(uint64_t lo, uint64_t hi) {
-#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__)
+#if !defined(_WIN32)
+    static int keep = -1;
+    if (keep < 0) keep = env_on("HOS_KEEP_FREED_PAGES");
+    if (keep) return 0;
+    extern int hos_posix_guest_discard(void *p, size_t n);
+#endif
     uint64_t done = 0;
     LOCK();
     const uint64_t floor = region_floor < HOS_SPACE_END ? region_floor : HOS_SPACE_END;
@@ -251,11 +257,23 @@ uint64_t hos_region_release_gaps(uint64_t lo, uint64_t hi) {
         if (a >= top) continue;   /* (above what is left of the range) */
         if (b < top) {
             const uint64_t g = b > lo ? b : lo;
-            if (top > g && VirtualFree(GP(g), (SIZE_T)(top - g), MEM_DECOMMIT)) done += top - g;
+            if (top > g) {
+#if defined(_WIN32)
+                if (VirtualFree(GP(g), (SIZE_T)(top - g), MEM_DECOMMIT)) done += top - g;
+#else
+                if (hos_posix_guest_discard(GP(g), (size_t)(top - g)) == 0) done += top - g;
+#endif
+            }
         }
         top = a & ~0xFFFULL;
     }
-    if (top > lo && VirtualFree(GP(lo), (SIZE_T)(top - lo), MEM_DECOMMIT)) done += top - lo;
+    if (top > lo) {
+#if defined(_WIN32)
+        if (VirtualFree(GP(lo), (SIZE_T)(top - lo), MEM_DECOMMIT)) done += top - lo;
+#else
+        if (hos_posix_guest_discard(GP(lo), (size_t)(top - lo)) == 0) done += top - lo;
+#endif
+    }
     UNLOCK();
     return done;
 #else

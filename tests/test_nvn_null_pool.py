@@ -51,15 +51,19 @@ def main():
     map_ = block(source, "NV(nvnMemoryPoolMap)")
     address = block(source, "NV(nvnMemoryPoolGetBufferAddress)")
     invalidate = block(source, "NV(nvnMemoryPoolInvalidateMappedRange)")
+    init_pool = block(source, "NV(nvnMemoryPoolInitialize)")
+    fin_pool = block(source, "NV(nvnMemoryPoolFinalize)")
 
     fixture = r'''#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+typedef int32_t LONG;
 typedef struct { uint64_t x[32]; } Ctx;
 typedef struct {
     uint32_t magic, flags;
-    uint8_t *mem;
+    uint64_t mem;
     uint64_t size, gpu;
     void *vmap;
 } nvn_pool;
@@ -69,6 +73,42 @@ typedef struct {
 #define NV(name) __attribute__((noinline)) static void n_##name(Ctx *c, void *u_)
 #define NVN_MAGIC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 #define NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS 0x1
+#define NVN_MEMORY_POOL_FLAGS_VIRTUAL 0x10
+#define VPAGE 0x10000ULL
+#define VBASE (1ULL << 40)
+typedef struct {
+    void *dev;
+    uint64_t mem, size;
+    uint32_t flags;
+} nvn_pool_builder;
+struct nvn_vmap {
+    uint64_t gpu, size, *page;
+    uint32_t *run;
+    struct nvn_vmap *next;
+};
+static struct nvn_vmap *vmaps, *dead_vmaps;
+static uint64_t next_vbase = VBASE;
+static int vmap_lock, vmap_gen;
+#define AcquireSRWLockExclusive(p) ((void)(p))
+#define ReleaseSRWLockExclusive(p) ((void)(p))
+#define InterlockedIncrement(p) (++*(p))
+#define OLOG(...) ((void)0)
+#define U32(i) ((uint32_t)c->x[i])
+static struct nvn_vmap *pool_vmap(const nvn_pool *o) { (void)o; return NULL; }
+static void gw(uint64_t a, uint64_t b) { (void)a; (void)b; }
+static int tracked_add, tracked_rem, memsplit_add, memsplit_rem, flags_sent, fin_sent;
+static uint32_t last_flags_sent;
+static void hos_gpu_track(uint64_t a, uint64_t b, int on) { (void)a; (void)b; if (on) tracked_add++; else tracked_rem++; }
+static void rx_nvn_pool_created(uint64_t a, uint64_t b) { (void)a; (void)b; }
+static void rx_nvn_vmap_changing(uint64_t a, uint64_t b) { (void)a; (void)b; }
+void hos_prompts_pool(uint64_t a, uint64_t b) { (void)a; (void)b; }
+void hos_prompts_pool_gone(uint64_t a) { (void)a; }
+void hos_memsplit_pool(uint64_t a, uint64_t b, uint32_t f, int add) {
+    (void)a; (void)b; (void)f;
+    if (add) memsplit_add++; else memsplit_rem++;
+}
+void rx_nvn_pool_flags(uint64_t a, uint64_t b, uint32_t f) { (void)a; (void)b; flags_sent++; last_flags_sent = f; }
+void rx_nvn_pool_finalized(uint64_t a, uint64_t b) { (void)a; (void)b; fin_sent++; }
 static int logs;
 static void hos_log(const char *fmt, ...) { (void)fmt; logs++; }
 static void die(const char *fmt, ...) { (void)fmt; }
@@ -76,7 +116,7 @@ static uint64_t h2g(void *p) { return (uint64_t)(uintptr_t)p; }
 #define RETP(p) RET(h2g(p))
 #define U64(i) (c->x[i])
 static void rx_nvn_invalidate(uint64_t a, uint64_t b) { (void)a; (void)b; }
-''' + guard + "\n" + flags + "\n" + size + "\n" + map_ + "\n" + address + "\n" + invalidate + r'''
+''' + guard + "\n" + init_pool + "\n" + fin_pool + "\n" + flags + "\n" + size + "\n" + map_ + "\n" + address + "\n" + invalidate + r'''
 int main(void) {
     Ctx c;
     memset(&c, 0, sizeof c);
@@ -109,7 +149,7 @@ int main(void) {
     memset(&pool, 0, sizeof pool);
     pool.magic = NVN_MAGIC('P', 'O', 'O', 'L');
     pool.flags = 0x40;
-    pool.mem = (uint8_t *)(uintptr_t)0x1234;
+    pool.mem = 0x1234;
     pool.size = 0x2000;
     pool.gpu = 0x5678;
     c.x[0] = (uint64_t)(uintptr_t)&pool;
@@ -138,7 +178,45 @@ int main(void) {
     }
     c.x[0] = (uint64_t)(uintptr_t)&pool;
     n_nvnMemoryPoolInvalidateMappedRange(&c, NULL);
-    puts("PASS: a null memory pool answers 0; a real pool keeps its flags, size, mapping and address");
+
+    /* Lifecycle hooks: Initialize notifies memsplit + renderer flags; Finalize notifies once, never on NULL or double-finalize. */
+    memset(&c, 0, sizeof c);
+    n_nvnMemoryPoolFinalize(&c, NULL);
+    if (memsplit_rem != 0 || fin_sent != 0) {
+        fprintf(stderr, "FAIL: null pool finalize notified lifecycle hooks (%d, %d)\n", memsplit_rem, fin_sent);
+        return 1;
+    }
+    nvn_pool_builder b;
+    memset(&b, 0, sizeof b);
+    b.mem = 0x20000000ULL;
+    b.size = 0x40000ULL;
+    b.flags = 0x24U;
+    nvn_pool live;
+    memset(&live, 0, sizeof live);
+    c.x[0] = (uint64_t)(uintptr_t)&live;
+    c.x[1] = (uint64_t)(uintptr_t)&b;
+    n_nvnMemoryPoolInitialize(&c, NULL);
+    if (memsplit_add != 1 || flags_sent != 1 || last_flags_sent != 0x24U) {
+        fprintf(stderr, "FAIL: Initialize did not notify hos_memsplit_pool/rx_nvn_pool_flags (memsplit=%d flags=%d)\n",
+                memsplit_add, flags_sent);
+        return 1;
+    }
+    c.x[0] = (uint64_t)(uintptr_t)&live;
+    n_nvnMemoryPoolFinalize(&c, NULL);
+    if (memsplit_rem != 1 || fin_sent != 1) {
+        fprintf(stderr, "FAIL: Finalize did not notify hos_memsplit_pool/rx_nvn_pool_finalized (memsplit=%d fin=%d)\n",
+                memsplit_rem, fin_sent);
+        return 1;
+    }
+    /* Double-finalize must be a no-op so recycled pool memory is not untracked again. */
+    c.x[0] = (uint64_t)(uintptr_t)&live;
+    n_nvnMemoryPoolFinalize(&c, NULL);
+    if (memsplit_rem != 1 || fin_sent != 1 || tracked_rem != 1) {
+        fprintf(stderr, "FAIL: second Finalize notified lifecycle hooks again (memsplit=%d fin=%d track=%d)\n",
+                memsplit_rem, fin_sent, tracked_rem);
+        return 1;
+    }
+    puts("PASS: null/double pool finalize safe; real pool lifecycle hooks fire once on Initialize and Finalize");
     return 0;
 }
 '''
