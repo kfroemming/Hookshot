@@ -147,16 +147,76 @@ A64_FPXK int a64_fpxk_fma##W(Ctx *c, uint64_t a0, uint64_t a1, uint64_t a2, int 
         } \
         rule = 1; \
     } else { \
-        if (mul || !(a & ~(SIGN)) || !(b & ~(SIGN)) || (fz && (sa || sb || sz))) return 0; \
-        if (!(ZERO)) return 0; \
-        f = 0; \
-        r = 0; \
-        rule = 2; \
+        if (!mul && (a & ~(SIGN)) && (b & ~(SIGN)) && !(fz && (sa || sb || sz)) && (ZERO)) { \
+            f = 0; \
+            r = 0; \
+            rule = 2; \
+        } else { \
+            return a64_fpxk_easy##W(c, a, b, z, mul, fz, f, v); \
+        } \
     } \
     A64_FPXK_PROBE(rule); \
     c->fpsr |= f; \
     *v = r; \
     return 1; }
+/* Finite FMA rescue inside RECOMP_FPX_OPEN (RN, DN=0, no traps, FPSR.IXC already set):
+   - binary32: (double)fa * (double)fb is exact (48 <= 53 bits); TwoSum(p, zd) gives exact s + e, round-to-odd in
+     binary64 avoids double rounding across normal and subnormal binary32 outputs, and before-rounding tininess at
+     2^-126 is decided exactly from (s, e);
+   - binary64: on FMA3 hosts, normal finite non-subnormal results above 2^-1022 resolve in one hardware FMA. */
+A64_FPXK int a64_fpxk_easy32(Ctx *c, uint32_t a, uint32_t b, uint32_t z, int mul, int fz, uint32_t f, uint64_t *v) {
+    if (mul) return 0;
+    if (fz) {
+        if (a64_fpxk_sub32(a)) a &= 0x80000000u;
+        if (a64_fpxk_sub32(b)) b &= 0x80000000u;
+        if (a64_fpxk_sub32(z)) z &= 0x80000000u;
+    }
+    const double p = (double)recomp_fpx_f(a) * (double)recomp_fpx_f(b);
+    const double zd = (double)recomp_fpx_f(z);
+    const double s = p + zd;
+    if (s == 0.0) {
+        c->fpsr |= f;
+        *v = recomp_fpx_fb((float)s);
+        return 1;
+    }
+    const double t1 = s - p;
+    const double e = (p - (s - t1)) + (zd - t1);
+    const double as = s < 0.0 ? -s : s;
+    const int tiny = as < 0x1p-126 || (as == 0x1p-126 && (s > 0.0 ? e < 0.0 : e > 0.0));
+    if (fz && tiny) {
+        c->fpsr |= f | 8u;
+        *v = (uint32_t)(recomp_fpx_db(s) >> 32) & 0x80000000u;
+        return 1;
+    }
+    double so = s;
+    if (e != 0.0) {
+        uint64_t sb = recomp_fpx_db(s);
+        if (!(sb & 1u)) {
+            sb += ((e > 0.0) == (s > 0.0)) ? 1u : ~(uint64_t)0;
+            so = recomp_fpx_d(sb);
+        }
+    }
+    const float rf = (float)so;
+    const uint32_t rb = (uint32_t)recomp_fpx_fb(rf);
+    if ((rb & 0x7f800000u) == 0x7f800000u) f |= 4u;
+    else if (tiny && (e != 0.0 || (double)rf != s)) f |= 8u;
+    c->fpsr |= f;
+    *v = rb;
+    return 1;
+}
+A64_FPXK int a64_fpxk_easy64(Ctx *c, uint64_t a, uint64_t b, uint64_t z, int mul, int fz, uint32_t f, uint64_t *v) {
+#if RECOMP_FPX_FMA64
+    if (!mul && f == 0) {
+        const uint64_t t = recomp_fpx_db(__builtin_fma(recomp_fpx_d(a), recomp_fpx_d(b), recomp_fpx_d(z)));
+        if (RECOMP_FPX_BIG64(t)) {
+            *v = t;
+            return 1;
+        }
+    }
+#endif
+    (void)c; (void)a; (void)b; (void)z; (void)mul; (void)fz; (void)f; (void)v;
+    return 0;
+}
 /* Z: whether a*b + z is exactly zero (a, b nonzero finite, z finite). binary32 in binary64: the product of two binary32
    values is exact there and the sum is rounded once; a nonzero exact sum is a multiple of 2^-298 and far above binary64's
    smallest subnormal, so it cannot round to zero: the test is exact for every operand. binary64: the host's FMA rounds

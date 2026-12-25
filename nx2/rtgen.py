@@ -49,7 +49,106 @@ ADDR64 = r"""#ifndef A64_ADDR64
 RET_MISMATCH = ("void a64_ret_mismatch(Ctx *A64_NOESC c, uint64_t pc);         "
                 "/* RET to something other than the caller (debug builds) */")
 THREAD = "    void *thread;               /* the OS layer's thread object */\n} GuestContext;"
-LOOKUP = "    uint32_t a = (uint32_t)addr, lo = 0, hi = a64_fn_count;"
+LOOKUP_OLD = r"""A64Fn a64_lookup(uint64_t addr) {
+    if (addr >> 32 || !addr) return NULL;
+    uint32_t a = (uint32_t)addr, lo = 0, hi = a64_fn_count;
+    uint64_t *slot = &lookup_cache[(a >> 2 ^ a >> 20) & 0x3FFFF];
+    const uint64_t e = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    const intptr_t anchor = (intptr_t)&a64_lookup;
+    if ((uint32_t)(e >> 32) == a) return (int32_t)(uint32_t)e == A64_NO_FN ? NULL : (A64Fn)(anchor + (int32_t)(uint32_t)e);
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        if (a64_fn_addr[mid] < a) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < a64_fn_count && a64_fn_addr[lo] == a) {
+        const intptr_t delta = (intptr_t)a64_fn_ptr[lo] - anchor;
+        if (delta == (int32_t)delta) __atomic_store_n(slot, (uint64_t)a << 32 | (uint32_t)(int32_t)delta, __ATOMIC_RELAXED);
+        return a64_fn_ptr[lo];
+    }
+    A64Fn h = a64_lookup_host(addr);
+    if (h) {
+        const intptr_t delta = (intptr_t)h - anchor;
+        if (delta == (int32_t)delta && (int32_t)delta != A64_NO_FN)
+            __atomic_store_n(slot, (uint64_t)a << 32 | (uint32_t)(int32_t)delta, __ATOMIC_RELAXED);
+        return h;
+    }
+    /* (remembered too: calls into the OS layer's other host calls searched the whole table each time) */
+    __atomic_store_n(slot, (uint64_t)a << 32 | (uint32_t)A64_NO_FN, __ATOMIC_RELAXED);
+    return NULL;
+}"""
+
+LOOKUP_NEW = r"""/* Read-only open-addressed hash table over a64_fn_addr[0..a64_fn_count), built once on first lookup so megamorphic BLR
+   sites neither contend on lookup_cache across worker threads nor fall into a 19-step L3-missing binary search. */
+static uint64_t *a64_fn_ht;
+static uint32_t a64_fn_ht_mask;
+static int a64_fn_ht_state;
+
+static void a64_fn_ht_init(void) {
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&a64_fn_ht_state, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    uint32_t cap = 64;
+    while ((uint64_t)cap <= (uint64_t)a64_fn_count * 2ULL ||
+           ((uint64_t)cap < (uint64_t)a64_fn_count * 4ULL && cap < (1u << 23)))
+        cap <<= 1;
+    uint64_t *ht = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    if (!ht) {
+        __atomic_store_n(&a64_fn_ht_state, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint32_t mask = cap - 1;
+    for (uint32_t i = 0; i < a64_fn_count; i++) {
+        const uint32_t a = a64_fn_addr[i];
+        if (!a) continue;
+        uint32_t h = ((a * 0x9E3779B1u) ^ (a >> 16)) & mask;
+        while (ht[h]) h = (h + 1) & mask;
+        ht[h] = ((uint64_t)a << 32) | i;
+    }
+    a64_fn_ht = ht;
+    a64_fn_ht_mask = mask;
+    __atomic_store_n(&a64_fn_ht_state, 2, __ATOMIC_RELEASE);
+}
+
+A64Fn a64_lookup(uint64_t addr) {
+    if (addr >> 32 || !addr) return NULL;
+    const uint32_t a = (uint32_t)addr;
+    int st = __atomic_load_n(&a64_fn_ht_state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(st == 0, 0)) {
+        a64_fn_ht_init();
+        st = __atomic_load_n(&a64_fn_ht_state, __ATOMIC_ACQUIRE);
+    }
+    if (__builtin_expect(st == 2, 1)) {
+        const uint64_t *ht = a64_fn_ht;
+        const uint32_t mask = a64_fn_ht_mask;
+        for (uint32_t h = ((a * 0x9E3779B1u) ^ (a >> 16)) & mask;; h = (h + 1) & mask) {
+            const uint64_t he = ht[h];
+            if ((uint32_t)(he >> 32) == a) return a64_fn_ptr[(uint32_t)he];
+            if (!he) break;
+        }
+    } else {
+        uint32_t lo = 0, hi = a64_fn_count;
+        while (lo < hi) {
+            uint32_t mid = (lo + hi) >> 1;
+            if (a64_fn_addr[mid] < a) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < a64_fn_count && a64_fn_addr[lo] == a) return a64_fn_ptr[lo];
+    }
+    uint64_t *slot = &lookup_cache[((a * 0x9E3779B1u) ^ (a >> 16)) & 0x3FFFF];
+    const uint64_t e = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    const intptr_t anchor = (intptr_t)&a64_lookup;
+    if ((uint32_t)(e >> 32) == a) return (int32_t)(uint32_t)e == A64_NO_FN ? NULL : (A64Fn)(anchor + (int32_t)(uint32_t)e);
+    A64Fn h = a64_lookup_host(addr);
+    if (h) {
+        const intptr_t delta = (intptr_t)h - anchor;
+        if (delta == (int32_t)delta && (int32_t)delta != A64_NO_FN)
+            __atomic_store_n(slot, (uint64_t)a << 32 | (uint32_t)(int32_t)delta, __ATOMIC_RELAXED);
+        return h;
+    }
+    /* (remembered too: calls into the OS layer's other host calls searched the whole table each time) */
+    __atomic_store_n(slot, (uint64_t)a << 32 | (uint32_t)A64_NO_FN, __ATOMIC_RELAXED);
+    return NULL;
+}"""
 # (the soft write watch's table at the window's size, the address masked into it: a stray pointer marks a wrong
 # page, never memory past the table)
 MARK_NATIVE = r"""extern uint8_t a64_dirty[1u << 20];
@@ -84,8 +183,7 @@ SUBST = {
         (MARK_NATIVE, MARK_NATIVE_64),
     ],
     "a64_rt.c": [
-        (LOOKUP, "#if A64_ADDR64\n    if (addr >> 32) return NULL;   /* (code lies below 4 GB: never a truncated match) */\n"
-                 "#endif\n" + LOOKUP),
+        (LOOKUP_OLD, LOOKUP_NEW),
         ("uint8_t a64_dirty[1u << 20];", "uint8_t a64_dirty[A64_DIRTY_PAGES];"),
     ],
 }
