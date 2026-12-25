@@ -124,7 +124,7 @@ static int spin_for_release(uint64_t mutex, uint32_t held) {
     if (limit <= 0 || (m >= 4 && (__atomic_add_fetch(&tries[slot], 1, __ATOMIC_RELAXED) & 31))) return 0;
     const int64_t end = hos_now_ns() + limit;
     for (;;) {
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < 64; i++) {
             if (word_get(mutex) != held) {
                 __atomic_store_n(&misses[slot], 0, __ATOMIC_RELAXED);
                 return 1;

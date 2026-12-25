@@ -8,6 +8,7 @@
 #include "vk_state.h"
 
 namespace mkwvk {
+struct Program;
 /// Something other than the draw path pushed or bound descriptors in the recording (its next push is whole)
 void descriptors_disturbed();
 
@@ -116,6 +117,9 @@ void pipeline_cache_save_play();   // what play made since the last save, into a
 // (the window closed: what play made since the last save, a few ms; the start's cache is not written there, as before)
 void pipeline_cache_close();
 void pipeline_cache_play();   // (the start-up done: what play makes goes into play files of its own)
+void cs_module_release(Program& p);
+void pipeline_retire_replaced(VkPipeline pipe);
+void pipelines_reap_frame();
 /// (hookshot) hookshot_pipeline_states.bin's bytes now, no record half written (the menu's Save my pipeline list); *present: it is there
 std::string state_list_snapshot(bool* present);
 

@@ -114,9 +114,16 @@ def target_flags(cc, tmp):
     return flags + ["-fuse-ld=lld", "-B" + os.path.dirname(link), "-Wl,/nodefaultlib:oldnames"]
 
 
+def _nice():
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+
+
 def run(cmd, timeout=600):
     kw = {"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW} if os.name == "nt" \
-        else {"preexec_fn": lambda: os.nice(10)}
+        else {"preexec_fn": _nice}
     return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                           timeout=timeout, **kw)
 

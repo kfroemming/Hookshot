@@ -672,6 +672,7 @@ uint64_t test_vram_bytes(uint64_t heap);
 /// vram_usage asked of the driver now (VMA asks again for a new frame index), for the status line; false when the driver
 /// gives no budget (VK_EXT_memory_budget): used is then the game's own allocations
 bool vram_usage_now(uint64_t* used, uint64_t* budget);
+void vram_budget_tick();
 void vma_log_heaps();
 /// one log line: which memory type and heap an allocation landed in (device-local / host-visible / cached)
 void log_alloc_where(const char* what, VmaAllocation allocation);

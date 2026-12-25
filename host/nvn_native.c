@@ -340,6 +340,9 @@ NV(nvnMemoryPoolInitialize) {
     o->gpu = b->mem;
     hos_gpu_track(o->gpu, o->size, 1);   /* (the CPU's writes to it reach the renderer through write watch) */
     rx_nvn_pool_created(o->gpu, o->size);
+    void hos_memsplit_pool(uint64_t addr, uint64_t size, uint32_t flags, int add);
+    hos_memsplit_pool(o->gpu, o->size, o->flags, 1);
+    rx_nvn_pool_flags(o->gpu, o->size, o->flags);
     void hos_prompts_pool(uint64_t mem, uint64_t size);   /* (hookshot, prompts.c: the button prompts' textures, changed in place) */
     hos_prompts_pool(o->mem, o->size);
     OLOG("pool %#llx size %#llx flags %#x", (unsigned long long)o->gpu, (unsigned long long)o->size, o->flags);
@@ -379,6 +382,9 @@ NV(nvnMemoryPoolFinalize) {
         ReleaseSRWLockExclusive(&vmap_lock);
     } else if (o->mem && o->magic == NVN_MAGIC('P', 'O', 'O', 'L')) {
         hos_gpu_track(o->gpu, o->size, 0);
+        void hos_memsplit_pool(uint64_t addr, uint64_t size, uint32_t flags, int add);
+        hos_memsplit_pool(o->gpu, o->size, o->flags, 0);
+        rx_nvn_pool_finalized(o->gpu, o->size);
         void hos_prompts_pool_gone(uint64_t mem);   /* (hookshot, prompts.c: the prompts' textures no longer written there) */
         hos_prompts_pool_gone(o->mem);
     } else if (o->mem) {
@@ -1319,10 +1325,16 @@ NV(nvnQueueSetDebugLabel) {}
    page faults. A class keeps at most POOL_KEEP bytes; the rest goes back to the heap. NVN_NO_POOL=1: the heap. */
 #define POOL_MIN 6       /* 64 bytes */
 #define POOL_MAX 26      /* 64 MiB: bigger blocks use the heap */
+#define POOL_TLS_MAX 16  /* per-thread magazine up to 64 KiB */
+#define POOL_TLS_SLOTS 4
 #define POOL_KEEP (64ull << 20)
+#define POOL_TOTAL_KEEP (128ull << 20)
 static SRWLOCK pool_lock = SRWLOCK_INIT;
 static void *pool_head[POOL_MAX + 1];
 static uint64_t pool_bytes[POOL_MAX + 1];
+static uint64_t pool_total_bytes;
+typedef struct { void *slot[POOL_TLS_SLOTS]; uint8_t n; } pool_mag;
+static _Thread_local pool_mag pool_tls[POOL_TLS_MAX + 1];
 static int pool_off(void) {
     static int off = -1;
     if (off < 0) off = env_on("NVN_NO_POOL");
@@ -1338,11 +1350,14 @@ static void *pool_get(size_t n, unsigned *cls, const char *what) {   /* (never N
     const unsigned c = pool_off() ? POOL_MAX + 1 : pool_class(n);
     *cls = c;
     if (c > POOL_MAX) return hos_xmalloc(n, what);
+    if (c <= POOL_TLS_MAX && pool_tls[c].n) return pool_tls[c].slot[--pool_tls[c].n];
     AcquireSRWLockExclusive(&pool_lock);
     void *b = pool_head[c];
     if (b) {
         pool_head[c] = *(void **)b;
-        pool_bytes[c] -= (uint64_t)1 << c;
+        const uint64_t sz = (uint64_t)1 << c;
+        pool_bytes[c] -= sz;
+        pool_total_bytes -= sz;
     }
     ReleaseSRWLockExclusive(&pool_lock);
     return b ? b : hos_xmalloc((size_t)1 << c, what);
@@ -1353,12 +1368,18 @@ static void pool_put(void *b, unsigned cls) {
         free(b);
         return;
     }
+    if (cls <= POOL_TLS_MAX && pool_tls[cls].n < POOL_TLS_SLOTS) {
+        pool_tls[cls].slot[pool_tls[cls].n++] = b;
+        return;
+    }
+    const uint64_t sz = (uint64_t)1 << cls;
     AcquireSRWLockExclusive(&pool_lock);
-    const int keep = pool_bytes[cls] + ((uint64_t)1 << cls) <= POOL_KEEP;
+    const int keep = pool_bytes[cls] + sz <= POOL_KEEP && pool_total_bytes + sz <= POOL_TOTAL_KEEP;
     if (keep) {
         *(void **)b = pool_head[cls];
         pool_head[cls] = b;
-        pool_bytes[cls] += (uint64_t)1 << cls;
+        pool_bytes[cls] += sz;
+        pool_total_bytes += sz;
     }
     ReleaseSRWLockExclusive(&pool_lock);
     if (!keep) free(b);
@@ -1450,15 +1471,20 @@ NV(nvnCommandBufferSetCommandMemoryCallbackEnabled) {}
 NV(nvnCommandBufferSetControlMemoryCallbackEnabled) {}
 NV(nvnCommandBufferSetDebugLabel) {}
 
+typedef struct rec_node { uint64_t ctl; uint8_t *copy; struct rec_node *next; int marked; } rec_node;
+#define COPY_MAGIC 0x59504f43444d43ull   /* "CMDCOPY" */
+typedef struct { rec_node node; uint64_t magic, bytes, cls, pad; } copy_prefix;   /* (cls: its pool class; embedded node) */
+
 static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { nvn_op_hdr h = {op, size}; memcpy(p, &h, sizeof h); }
 static void cmd_reserve_rec(cmd_rec *o, size_t need) {
     if (o->seg && need + OP_RESERVE <= (size_t)(o->end - o->cur)) return;
-    const size_t used = o->seg ? (size_t)(o->cur - o->seg) : 0;
+    const size_t used = o->seg ? (size_t)(o->cur - o->seg) : sizeof(copy_prefix);
     size_t cap = o->seg ? (size_t)(o->end - o->seg) : 0;
-    if (!cap) cap = 64 << 10;
+    if (!cap) cap = 8 << 10;
     while (used + need + OP_RESERVE > cap) cap *= 2;
     unsigned cls;
     uint8_t *b = (uint8_t *)pool_get(cap, &cls, "native NVN: recording buffer");
+    if (cls <= POOL_MAX) cap = (size_t)1 << cls;
     if (o->seg) {
         memcpy(b, o->seg, used);
         InterlockedAdd64(&seg_bytes, -(LONG64)(o->end - o->seg));
@@ -1499,7 +1525,6 @@ NV(nvnCommandBufferAddCommandMemory) {
    looking at the others (a scan of every copy at each call was ~4% of TOTK's frame threads: ~22000 live copies). By
    4 KiB page a 2 MiB range walked ~500 buckets under the exclusive lock the recording threads also take
    (totk-pc-recomp dc69797: 1.4.3 field walk 72-77 -> 78-80 fps with 64 KiB blocks). HOS_NVN_REC_SHIFT=12: by page. */
-typedef struct rec_node { uint64_t ctl; uint8_t *copy; struct rec_node *next; int marked; } rec_node;
 #define REC_BUCKETS 65536u
 static rec_node **rec_buckets;
 static size_t ncopies;
@@ -1508,8 +1533,6 @@ static unsigned rec_shift = 16;   /* (set when the buckets are made) */
 static unsigned rec_bucket(uint64_t ctl) { return (unsigned)(((ctl >> rec_shift) * 0x9E3779B97F4A7C15ull) >> 48) & (REC_BUCKETS - 1); }
 static SRWLOCK copy_lock = SRWLOCK_INIT;
 static volatile LONG64 copy_bytes;
-#define COPY_MAGIC 0x59504f43444d43ull   /* "CMDCOPY" */
-typedef struct { uint64_t magic, bytes, cls; } copy_prefix;   /* (cls: its pool class) */
 /* released copies wait until the replay passed every submit made before their release (the replay runs behind) */
 typedef struct { copy_prefix *p; uint64_t after; } dead_copy;
 static dead_copy *dead;
@@ -1629,7 +1652,6 @@ static void release_copies(uint64_t lo, uint64_t hi) {
             live_handle_remove((uint64_t)(uintptr_t)n->copy);
             dead_copy_add(p, after);
             *pn = n->next;
-            free(n);
             ncopies--;
         }
     }
@@ -1681,7 +1703,6 @@ static size_t sweep_overwritten_copies(void) {   /* (copy_lock held) */
             live_handle_remove((uint64_t)(uintptr_t)n->copy);
             dead_copy_add(pre, after);
             *pn = n->next;
-            free(n);
             ncopies--;
             swept++;
         }
@@ -1710,7 +1731,7 @@ NV(nvnCommandBufferBeginRecording) {
     if (o->recording) hos_log("nvn: BeginRecording while recording");
     o->recording = 1;
     cmd_rec *r = cmd_host(o);
-    r->cur = r->seg;
+    if (r->seg) r->cur = r->seg + sizeof(copy_prefix);
     o->rec_start = o->cmd_used;
     uint8_t *p = cmd_alloc(o, 8);
     put_hdr(p, NOP_BEGIN, 8);
@@ -1797,12 +1818,33 @@ NV(nvnCommandBufferEndRecording) {
     put_hdr(p, NOP_END, 8);
     o->hw_used -= 8;
     o->recording = 0;
-    const cmd_rec *r = cmd_host(o);
-    uint8_t *copy = flatten(r->seg, (size_t)(r->cur - r->seg));
+    cmd_rec *r = cmd_host(o);
+    uint8_t *const body = r->seg + sizeof(copy_prefix);
+    const size_t used = (size_t)(r->cur - body);
+    const size_t total = sizeof(copy_prefix) + used;
+    const size_t seg_cap = (size_t)(r->end - r->seg);
+    const unsigned seg_cls = pool_off() ? POOL_MAX + 1 : pool_class(seg_cap);
+    const unsigned want_cls = pool_off() ? POOL_MAX + 1 : pool_class(total);
+    uint8_t *copy;
+    if (!pool_off() && seg_cls <= POOL_MAX && seg_cap == ((size_t)1 << seg_cls) && seg_cls <= want_cls + 1) {
+        /* Zero-copy handoff: the segment already holds copy_prefix at its base and fits within 2x of the tightest
+           power-of-two class, so transfer ownership directly without memcpy or a second pool allocation. */
+        copy_prefix *pre = (copy_prefix *)r->seg;
+        pre->cls = seg_cls;
+        pre->magic = COPY_MAGIC;
+        pre->bytes = total;
+        InterlockedAdd64(&seg_bytes, -(LONG64)seg_cap);
+        InterlockedDecrement64(&seg_count);
+        InterlockedAdd64(&copy_bytes, (LONG64)total);
+        r->seg = r->cur = r->end = NULL;
+        copy = body;
+    } else {
+        copy = flatten(body, used);
+    }
     /* the copy is tied to the control memory position the console driver's descriptor would take */
     const uint64_t at = o->ctl + (o->ctl_used < o->ctl_size ? o->ctl_used : 0);
     o->ctl_used += 64;
-    rec_node *n = (rec_node *)malloc(sizeof *n);
+    rec_node *n = &((copy_prefix *)copy - 1)->node;
     n->ctl = o->ctl ? at : ~0ull;
     n->copy = copy;
     n->marked = 0;

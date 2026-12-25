@@ -78,7 +78,7 @@ static void set_lane(Ctx *c, int reg, int lane, uint32_t v) { memcpy((uint8_t *)
 static uint32_t get_lane(const Ctx *c, int reg, int lane) { uint32_t v; memcpy(&v, (const uint8_t *)c->vreg[reg] + 4 * lane, 4); return v; }
 
 static void check(int k, const Ctx *start) {
-    static Ctx a, b;   /* (static: a Ctx is large) */
+    static Ctx a, b, h;   /* (static: a Ctx is large) */
     memcpy(&a, start, sizeof a);
     memcpy(&b, start, sizeof b);
     CASES[k].old(&a);
@@ -86,6 +86,12 @@ static void check(int k, const Ctx *start) {
     checks++;
     if (a.fpsr != start->fpsr) flags_changed++;
     else flags_unchanged++;
+    if (!(start->fpcr & (RECOMP_FPX_FPCR_MASK | (1u << 24)))) {
+        memcpy(&h, start, sizeof h);
+        CASES[k].nat(&h);
+        if (memcmp(a.vreg, h.vreg, sizeof a.vreg) != 0 && mismatches++ < 12)
+            printf("NAT MISMATCH %s: fpcr %#llx\n", CASES[k].name, (unsigned long long)start->fpcr);
+    }
     if (memcmp(&a, &b, sizeof a) != 0) {
         if (mismatches++ < 12) {
             printf("MISMATCH %s: fpcr %#llx fpsr %#llx -> before %#llx, now %#llx\n", CASES[k].name,
@@ -170,16 +176,18 @@ int main(int argc, char **argv) {
         printf("(a Ctx is %u bytes)\n", (unsigned)sizeof(Ctx));
         for (int k = 0; k < ncases; k++) {
             if (CASES[k].rd == CASES[k].rn || CASES[k].rd == CASES[k].rm) continue;
-            double best[2] = {1e30, 1e30};
+            double best[3] = {1e30, 1e30, 1e30};
             for (int round = 0; round < 5; round++)
-                for (int which = 0; which < 2; which++) {
+                for (int which = 0; which < 3; which++) {
                     memcpy(st, pristine, sizeof st);
+                    void (*fn)(Ctx *) = which == 0 ? CASES[k].old : which == 1 ? CASES[k].now : CASES[k].nat;
                     const double t0 = test_now_ns();
-                    for (int i = 0; i < reps; i++) (which ? CASES[k].now : CASES[k].old)(&st[i & (NSTATE - 1)]);
+                    for (int i = 0; i < reps; i++) fn(&st[i & (NSTATE - 1)]);
                     const double ns = (test_now_ns() - t0) / reps;
                     if (ns < best[which]) best[which] = ns;
                 }
-            printf("%-28s before %6.2f ns, now %6.2f ns (%.1fx)\n", CASES[k].name, best[0], best[1], best[0] / best[1]);
+            printf("%-28s before %6.2f ns, exact %6.2f ns (%.1fx), hot-nat %6.2f ns (%.1fx)\n",
+                   CASES[k].name, best[0], best[1], best[0] / best[1], best[2], best[0] / best[2]);
         }
         return 0;
     } else {

@@ -94,13 +94,8 @@ static int cmp_range_lo(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
-    size_t n = 0, cap = 4096;
-    uint32_t *out = malloc(cap * sizeof *out);
-    /* two changes to the clean-span walk, both measured in Hyrule Field at play (Hyrule Field spin, i9-13900K,
-       paired runs of one binary with HOS_WALK, 2x2): the test in 256-page chunks (8 x 32-byte vector loads, one
-       branch, where the ladder tested 32 pages per load-and-branch: ~25 GB/s of a core), and one pass over the
-       union of the ranges (sorted, cursor) instead of a pass per range: 38.1 us a call -> 31.6, 51 ms/s -> 41 ms/s
-       of a core at 110 fps; fps unchanged (the scene is GPU-bound here: the win is CPU freed for smaller CPUs). */
+    size_t n = 0, cap = 0;
+    uint32_t *out = NULL;
     typedef long long v64x4 __attribute__((vector_size(32)));
     /* the merged GPU ranges (hos_gpu_guest_ranges) arrive sorted; the submit-time list (the renderer's mirrored
        pools) may not be and may overlap: sort a copy, or the cursor would skip pages the walk owes the GPU. */
@@ -119,6 +114,126 @@ static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **p
         qsort(scratch, (size_t)nranges, sizeof *scratch, cmp_range_lo);
         use = scratch;
     }
+#if defined(A64_DIRTY_L2)
+    /* Two-pass 2-level summary scan (1 L2 byte = 256 pages = 1 MB; ~10 KB L1d-resident for a 10 GB game):
+       Pass 1 scans only a64_dirty_l2 over the requested ranges, clearing dirty L2 bytes with plain stores and recording
+       dirty spans. A single SEQ_CST fence orders all L2 clears before Pass 2 reads a64_dirty.
+       Pass 2 scans a64_dirty only inside those dirty 1 MB blocks, and re-sets L2 if any uncovered page in a partial
+       1 MB block is still dirty (so adjacent pools never lose marks and small <1 MB pools never stay stuck dirty). */
+    typedef struct { uint32_t p0, p1; uint8_t partial; } DirtySpan;
+    DirtySpan stack_spans[256];
+    DirtySpan *spans = stack_spans;
+    size_t nspans = 0, cap_spans = 256;
+    uint64_t upto = 0, cleared_blk = ~0ULL;
+    const uint64_t gsz = hos_guest_size();
+    for (int r = 0; r < nranges; r++) {
+        const uint64_t lo = use[r][0], hi = use[r][1] < gsz ? use[r][1] : gsz;
+        uint64_t p1 = (hi + 4095) >> 12;
+        if (p1 > A64_DIRTY_PAGES) p1 = A64_DIRTY_PAGES;
+        if (p1 <= upto) continue;
+        uint64_t p = lo >> 12 < upto ? upto : lo >> 12;
+        while (p < p1) {
+            const uint64_t b = p >> 8;
+            if (!(p & 8191) && p + 8192 <= p1 && b != cleared_blk) {
+                v64x4 l2v;
+                __builtin_memcpy(&l2v, &a64_dirty_l2[b], 32);
+                if (!((l2v[0] | l2v[1]) | (l2v[2] | l2v[3]))) {
+                    p += 8192;
+                    continue;
+                }
+            }
+            if (!(p & 2047) && p + 2048 <= p1 && b != cleared_blk) {
+                uint64_t l2w;
+                memcpy(&l2w, &a64_dirty_l2[b], 8);
+                if (!l2w) {
+                    p += 2048;
+                    continue;
+                }
+            }
+            const uint64_t blk_end = (b + 1) << 8;
+            const uint64_t seg_end = blk_end < p1 ? blk_end : p1;
+            const uint8_t full = !(p & 255) && seg_end == blk_end;
+            if (b != cleared_blk) {
+                if (!__atomic_load_n(&a64_dirty_l2[b], __ATOMIC_RELAXED)) {
+                    p = seg_end;
+                    continue;
+                }
+                __atomic_store_n(&a64_dirty_l2[b], 0, __ATOMIC_RELAXED);
+                cleared_blk = b;
+            }
+            if (nspans && spans[nspans - 1].p1 == (uint32_t)p && (spans[nspans - 1].p0 >> 8) == (uint32_t)b) {
+                spans[nspans - 1].p1 = (uint32_t)seg_end;
+                if ((spans[nspans - 1].p0 & 255) == 0 && seg_end == blk_end) spans[nspans - 1].partial = 0;
+            } else {
+                if (nspans == cap_spans) {
+                    cap_spans *= 2;
+                    if (spans == stack_spans) {
+                        spans = (DirtySpan *)malloc(cap_spans * sizeof *spans);
+                        memcpy(spans, stack_spans, nspans * sizeof *spans);
+                    } else {
+                        spans = (DirtySpan *)realloc(spans, cap_spans * sizeof *spans);
+                    }
+                }
+                spans[nspans++] = (DirtySpan){(uint32_t)p, (uint32_t)seg_end, (uint8_t)!full};
+            }
+            p = seg_end;
+        }
+        upto = p1;
+    }
+    if (!nspans) {
+        *pages = NULL;
+        return 0;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (size_t s = 0; s < nspans; s++) {
+        uint64_t p = spans[s].p0;
+        const uint64_t p1 = spans[s].p1;
+        while (p < p1) {
+            if (!(p & 31) && p + 32 <= p1) {
+                uint64_t w[4];
+                memcpy(w, &a64_dirty[p], 32);
+                if (!(w[0] | w[1] | w[2] | w[3])) {
+                    p += 32;
+                    continue;
+                }
+            }
+            if (!(p & 7) && p + 8 <= p1) {
+                uint64_t w;
+                memcpy(&w, &a64_dirty[p], 8);
+                if (!w) {
+                    p += 8;
+                    continue;
+                }
+            }
+            if (__atomic_load_n(&a64_dirty[p], __ATOMIC_RELAXED) && __atomic_exchange_n(&a64_dirty[p], 0, __ATOMIC_ACQUIRE)) {
+                if (n == cap) {
+                    cap = cap ? cap * 2 : 4096;
+                    out = realloc(out, cap * sizeof *out);
+                }
+                out[n++] = (uint32_t)p;
+            }
+            p++;
+        }
+        const uint32_t b = spans[s].p0 >> 8;
+        if (spans[s].partial && (s + 1 == nspans || (spans[s + 1].p0 >> 8) != b)) {
+            const uint64_t base_p = (uint64_t)b << 8;
+            v64x4 a, b1, c, d, e, f, g, h, o;
+            __builtin_memcpy(&a, &a64_dirty[base_p], 32);
+            __builtin_memcpy(&b1, &a64_dirty[base_p + 32], 32);
+            __builtin_memcpy(&c, &a64_dirty[base_p + 64], 32);
+            __builtin_memcpy(&d, &a64_dirty[base_p + 96], 32);
+            __builtin_memcpy(&e, &a64_dirty[base_p + 128], 32);
+            __builtin_memcpy(&f, &a64_dirty[base_p + 160], 32);
+            __builtin_memcpy(&g, &a64_dirty[base_p + 192], 32);
+            __builtin_memcpy(&h, &a64_dirty[base_p + 224], 32);
+            o = ((a | b1) | (c | d)) | ((e | f) | (g | h));
+            if ((o[0] | o[1]) | (o[2] | o[3])) __atomic_store_n(&a64_dirty_l2[b], 1, __ATOMIC_RELEASE);
+        }
+    }
+    if (spans != stack_spans) free(spans);
+    *pages = out;
+    return (int64_t)n;
+#else
     uint64_t upto = 0;
     for (int r = 0; r < nranges; r++) {
         const uint64_t lo = use[r][0], hi = use[r][1] < hos_guest_size() ? use[r][1] : hos_guest_size();
@@ -159,7 +274,10 @@ static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **p
                 }
             }
             if (__atomic_load_n(&a64_dirty[p], __ATOMIC_RELAXED) && __atomic_exchange_n(&a64_dirty[p], 0, __ATOMIC_ACQUIRE)) {
-                if (n == cap) out = realloc(out, (cap *= 2) * sizeof *out);
+                if (n == cap) {
+                    cap = cap ? cap * 2 : 4096;
+                    out = realloc(out, cap * sizeof *out);
+                }
                 out[n++] = (uint32_t)p;
             }
             p++;
@@ -168,6 +286,7 @@ static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **p
     }
     *pages = out;
     return (int64_t)n;
+#endif
 }
 static int64_t host_collect(uint32_t **pages) {
     static uint64_t (*ranges)[2];
@@ -439,6 +558,8 @@ static void flush_early(void) {
 
 /* dll: hookshot_vk.dll (hookshot_vk.so on Linux), the Vulkan back end: one export */
 static int preparing_shaders;   /* (hookshot) rx_prepare_shaders: no window, no box when the renderer is missing */
+static void (*vk_pool_flags_fn)(uint64_t, uint64_t, uint32_t);
+static void (*vk_pool_finalized_fn)(uint64_t, uint64_t);
 static const MkwVkRenderer *load_vulkan(const char *dll) {
     char path[MAX_PATH];
     const DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
@@ -491,6 +612,8 @@ static const MkwVkRenderer *load_vulkan(const char *dll) {
         hos_log("rx: mkwvk_init version mismatch (%u vs %u): nothing is drawn", r->version, MKWVK_API_VERSION);
         return NULL;
     }
+    vk_pool_flags_fn = (void (*)(uint64_t, uint64_t, uint32_t))(void *)GetProcAddress(m, "mkwvk_pool_flags");
+    vk_pool_finalized_fn = (void (*)(uint64_t, uint64_t))(void *)GetProcAddress(m, "mkwvk_pool_finalized");
     return r;
 }
 
@@ -615,6 +738,8 @@ static void forward(const early_call *c) {
         vk ? vk->nvn_write_texels(&c->t, c->level, c->layer0, &c->r, c->data, c->row, c->img)
            : wgr_nvn_write_texels(&c->t, c->level, c->layer0, &c->r, c->data, c->row, c->img);
         break;
+    case 6: if (vk && vk_pool_flags_fn) vk_pool_flags_fn(c->row, c->img, c->level); break;
+    case 7: if (vk && vk_pool_finalized_fn) vk_pool_finalized_fn(c->row, c->img); break;
     }
 }
 void rx_nvn_register_texture(int id, const nvn_tex *t, const nvn_view *v) {
@@ -756,4 +881,20 @@ void rx_nvn_vmap_changing(uint64_t gpu, uint64_t size) {
 }
 void rx_nvn_pool_created(uint64_t gpu, uint64_t size) {
     if (vk && vk->nvn_pool_created) vk->nvn_pool_created(gpu, size);
+}
+void rx_nvn_pool_flags(uint64_t gpu, uint64_t size, uint32_t flags) {
+    if (!started) {
+        early_call c = {6, 0};
+        c.row = gpu, c.img = size, c.level = flags;
+        if (keep_early(&c)) return;
+    }
+    if (vk && vk_pool_flags_fn) vk_pool_flags_fn(gpu, size, flags);
+}
+void rx_nvn_pool_finalized(uint64_t gpu, uint64_t size) {
+    if (!started) {
+        early_call c = {7, 0};
+        c.row = gpu, c.img = size;
+        if (keep_early(&c)) return;
+    }
+    if (vk && vk_pool_finalized_fn) vk_pool_finalized_fn(gpu, size);
 }

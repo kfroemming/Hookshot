@@ -62,6 +62,31 @@ FCVTZS = """#if !defined(RECOMP_NO_NATIVE_FP) && !defined(__FAST_MATH__) && !def
         if ((double)r != d) *fpsr |= UINT64_C(16);
         return (uint64_t)r;
     }
+    if (rmode == 3 && !is_signed && !(bits >> (fp_bits - 1)) && exponent - 1u < bias + int_bits - 1u) {
+        if (fp_bits == 32) {
+            const uint32_t narrow = (uint32_t)bits;
+            float f;
+            memcpy(&f, &narrow, 4);
+            if (int_bits == 32) {
+                const uint32_t r = (uint32_t)f;
+                if ((float)r != f) *fpsr |= UINT64_C(16);
+                return r;
+            }
+            const uint64_t r = (uint64_t)f;
+            if ((float)r != f) *fpsr |= UINT64_C(16);
+            return r;
+        }
+        double d;
+        memcpy(&d, &bits, 8);
+        if (int_bits == 32) {
+            const uint32_t r = (uint32_t)d;
+            if ((double)r != d) *fpsr |= UINT64_C(16);
+            return r;
+        }
+        const uint64_t r = (uint64_t)d;
+        if ((double)r != d) *fpsr |= UINT64_C(16);
+        return r;
+    }
 #endif
 """
 

@@ -226,4 +226,5 @@ rm -f "$OUT" "$OUT.zsync"
 (cd "$B" && ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$DEPS/appimagetool" --runtime-file "$DEPS/runtime-x86_64" \
     --comp zstd -u "$UPDATE_INFO" "$APPDIR" "$(basename "$OUT")")
 [ -f "$OUT.zsync" ] || { echo "appimagetool made no $OUT.zsync"; exit 1; }
+mkdir -p "$B/vk-work"
 echo "$OUT: $(du -h "$OUT" | cut -f1), update information: $UPDATE_INFO"

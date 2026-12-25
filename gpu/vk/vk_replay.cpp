@@ -7440,6 +7440,7 @@ void do_present(const nvn_tex* t, const int crop[4], float cover) {
                        framegen_record(r.cmd, texture_view(tex, t, nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample), sw,
                                        sh, crop, cover, present_native_pq.load(std::memory_order_relaxed));
         texture_frame(completed());
+        pipelines_reap_frame();
         full_barrier(r.cmd);
         presents++;
         presents_now = presents;

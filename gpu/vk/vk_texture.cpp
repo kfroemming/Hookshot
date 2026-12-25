@@ -3287,8 +3287,29 @@ void park_drop_oldest_locked() {
     parked.erase(oldest);
     st_park_dropped++;
 }
-/// The texture's image copied into system memory before its eviction; false when it is not one that can be (then it goes as before)
-bool park_texture(const Texture& t, uint64_t frame) {
+void park_clear() {
+    if (!st_parked.load(std::memory_order_relaxed)) return;
+    std::vector<std::pair<VkBuffer, VmaAllocation>> drop;
+    {
+        std::lock_guard lk(parked_mu);
+        if (parked.empty()) return;
+        drop.reserve(parked.size());
+        for (auto& kv : parked) drop.push_back({kv.second.buf, kv.second.alloc});
+        st_park_dropped += (int64_t)parked.size();
+        parked.clear();
+        parked_bytes = 0;
+    }
+    for (const auto& [b, a] : drop) reap([b, a] { destroy_buffer(b, a); });
+}
+struct ParkJob {
+    Texture* t = nullptr;
+    uint64_t frame = 0, total = 0;
+    uint32_t layers = 0;
+    std::vector<VkBufferImageCopy> regions;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VmaAllocation alloc = nullptr;
+};
+bool park_prepare(Texture& t, uint64_t frame, ParkJob& out) {
     const uint64_t cap = park_cap();
     if (!cap || !t.image || t.sparse || t.samples != VK_SAMPLE_COUNT_1_BIT || t.astc || t.bc || !t.width) return false;
     if (t.aspect != VK_IMAGE_ASPECT_COLOR_BIT && t.aspect != VK_IMAGE_ASPECT_DEPTH_BIT) return false;   // (no depth-stencil pairs)
@@ -3318,20 +3339,15 @@ bool park_texture(const Texture& t, uint64_t frame) {
     void* map = nullptr;
     if (!create_buffer_cached(total, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, buf, alloc, &map, true))
         return false;
-    bool ok = readback_begin();
-    if (ok) {
-        full_barrier(rb_cmd_for_park());   // (after what the submissions before wrote)
-        vkCmdCopyImageToBuffer(rb_cmd_for_park(), t.image, VK_IMAGE_LAYOUT_GENERAL, buf, (uint32_t)regions.size(), regions.data());
-        ok = readback_submit_wait();
-    }
-    if (!ok) {
-        destroy_buffer(buf, alloc);
-        return false;
-    }
+    out = {&t, frame, total, layers, std::move(regions), buf, alloc};
+    return true;
+}
+void park_commit(ParkJob& j) {
+    const Texture& t = *j.t;
     Parked p;
-    p.buf = buf, p.alloc = alloc, p.regions = std::move(regions), p.format = t.format, p.type = t.type;
+    p.buf = j.buf, p.alloc = j.alloc, p.regions = std::move(j.regions), p.format = t.format, p.type = t.type;
     p.aspect = t.aspect, p.width = t.width, p.height = t.height, p.depth = t.depth;
-    p.levels = t.levels, p.layers = layers, p.bytes = total, p.frame = frame, p.gen = memory_generation();
+    p.levels = t.levels, p.layers = j.layers, p.bytes = j.total, p.frame = j.frame, p.gen = memory_generation();
     const uint64_t key = evicted_key(t.gpu, t.width, t.height, t.nvn_format);
     const int64_t n = ++st_parked;
     {
@@ -3342,14 +3358,60 @@ bool park_texture(const Texture& t, uint64_t frame) {
             reap([b = old->second.buf, a = old->second.alloc] { destroy_buffer(b, a); });
             parked.erase(old);
         }
-        parked_bytes += total;
+        parked_bytes += j.total;
         parked.emplace(key, std::move(p));
     }
     if (n <= 40 || n % 100 == 0)
         logf("vk: texture #%u %#llx %ux%u x%u NVN %#x the GPU drew: evicted, its texels kept in system memory (%llu KB; %llu MB "
-             "parked, %lld so far)", t.id, (unsigned long long)t.gpu, t.width, t.height, t.layers, t.nvn_format,
-             (unsigned long long)(total >> 10), (unsigned long long)(parked_bytes >> 20), (long long)n);
-    return true;
+             "parked, %lld so far)", t.id, (unsigned long long)t.gpu, t.width, t.height, j.layers, t.nvn_format,
+             (unsigned long long)(j.total >> 10), (unsigned long long)(parked_bytes >> 20), (long long)n);
+}
+/// Batch readback of evicted GPU-drawn textures into system memory: up to 64 textures or 512 MB per fence wait
+void park_textures_batch(const std::vector<Texture*>& want, uint64_t frame, std::unordered_set<const Texture*>& parked_ok) {
+    if (want.empty()) return;
+    std::vector<ParkJob> batch;
+    uint64_t batch_bytes = 0;
+    auto run = [&] {
+        if (batch.empty()) return;
+        const bool begun = readback_begin();
+        if (!begun) {
+            for (ParkJob& j : batch) destroy_buffer(j.buf, j.alloc);
+            batch.clear(), batch_bytes = 0;
+            return;
+        }
+        full_barrier(rb_cmd_for_park());   // (after what the submissions before wrote)
+        for (ParkJob& j : batch)
+            vkCmdCopyImageToBuffer(rb_cmd_for_park(), j.t->image, VK_IMAGE_LAYOUT_GENERAL, j.buf,
+                                   (uint32_t)j.regions.size(), j.regions.data());
+        if (readback_submit_wait()) {
+            for (ParkJob& j : batch) {
+                park_commit(j);
+                parked_ok.insert(j.t);
+            }
+        } else {
+            for (ParkJob& j : batch) {
+                j.t->last_value = std::max(j.t->last_value, rec_value + 1);
+                Dead d{rec_value + 1, VK_NULL_HANDLE, nullptr, {}, {}};
+                d.buffer = j.buf, d.buffer_alloc = j.alloc;
+                dead.push_back(std::move(d));
+            }
+        }
+        batch.clear(), batch_bytes = 0;
+    };
+    for (Texture* tex : want) {
+        ParkJob j;
+        if (!park_prepare(*tex, frame, j)) continue;
+        batch_bytes += j.total;
+        batch.push_back(std::move(j));
+        if (batch.size() >= 64 || batch_bytes >= (512ull << 20)) run();
+    }
+    run();
+}
+/// The texture's image copied into system memory before its eviction; false when it is not one that can be (then it goes as before)
+bool park_texture(const Texture& t, uint64_t frame) {
+    std::unordered_set<const Texture*> ok;
+    park_textures_batch({const_cast<Texture*>(&t)}, frame, ok);
+    return !ok.empty();
 }
 /// A texture just made (its image cleared in cmd): the texels parked for its storage, size and format copied into it, when the
 /// storage kept them. True when it was filled so
@@ -6548,6 +6610,7 @@ void texture_frame(uint64_t completed) {
         return;
     }
     uint64_t used = 0, allowed = 0, block_free = 0;
+    vram_budget_tick();
     const bool known = vram_usage(&used, &allowed, &block_free);
     // (hookshot) RX_VK_VRAM_MB=<MB> for a test, else the one rule by what the driver allows at the first look: texture_budget.h.
     // No menu row or Quality preset sets it
@@ -6734,6 +6797,7 @@ void texture_frame(uint64_t completed) {
                      (unsigned long long)(total_bytes >> 20));
             }
         }
+        if (headroom_known && commit_free < reserve) park_clear();
     }
     // (hookshot) and Linux's memory pressure (MemAvailable and SwapFree in /proc/meminfo, linux_pressure.h): on a 16 GB Steam
     // Deck OLED, guest shmem (5.6-6.0 GB), renderer anon (~3.9 GB) and VMA blocks share the same RAM while RADV's device-heap
@@ -6771,6 +6835,7 @@ void texture_frame(uint64_t completed) {
                 linux_pressed = hold.active;
                 if (hold.active && !was_active) linux_entered_pressure = true;
                 if (hold.active) {
+                    park_clear();
                     const bool igpu = dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
                     if (igpu) {
                         budget = std::min(budget, held);
@@ -7142,6 +7207,16 @@ void texture_frame(uint64_t completed) {
         }
         run();
     }
+    std::unordered_set<const Texture*> parked_ok;
+    {   // (batch unflushable GPU-drawn textures into park_textures_batch so an eviction sweep does one readback wait per batch)
+        std::vector<Texture*> to_park;
+        for (const Evict& e : evict) {
+            if (flush_later.count(e.tex)) continue;
+            if (evict_reason::texels_lost(e.tex->gpu_written, e.overwritten, e.flush && flushed_ok.count(e.tex)))
+                to_park.push_back(e.tex);
+        }
+        park_textures_batch(to_park, frame_no, parked_ok);
+    }
     for (const Evict& e : evict) {   // (and each one's bookkeeping and its end, as before)
         Texture* tex = e.tex;
         if (flush_later.count(tex)) continue;
@@ -7150,7 +7225,7 @@ void texture_frame(uint64_t completed) {
             const bool lost = evict_reason::texels_lost(tex->gpu_written, e.overwritten, e.flush && flushed_ok.count(tex));
             tally.add(evict_reason::classify(e.shifted, e.overwritten), lost, tex->bytes, tex->released);
             // (hookshot: its texels nowhere else: kept in system memory (park_texture) for when it is made again at this storage)
-            const bool parked = lost && park_texture(*tex, frame_no);
+            const bool parked = lost && parked_ok.count(tex) != 0;
             static int lost_logged;
             if (lost && !parked && lost_logged++ < 100)
                 // (always over the budget: a sweep lets only drawn-over textures go, and those lose nothing)

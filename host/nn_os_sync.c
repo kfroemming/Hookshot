@@ -265,8 +265,9 @@ static Obj *mx_objs[MX_IX_CAP];
 static volatile long mx_next = 1;
 static int mx_ix_on(void) {
     static int v = -1;
-    if (v < 0) v = env_on("HOS_MUTEX_IX");
-    return v;
+    int on = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (on < 0) __atomic_store_n(&v, on = env_on("HOS_MUTEX_IX"), __ATOMIC_RELAXED);
+    return on;
 }
 static Obj *obj_mutex_ix(uint64_t key) {
     const int kind = K_MUTEX;
@@ -302,21 +303,34 @@ static Obj *obj_mutex_ix(uint64_t key) {
 static Obj *obj_nockpt(uint64_t key, int kind) {
     /* (hookshot: 128 still missed: obj_lookup was the busiest leaf in dense Kokiri, 3.2% of all samples, 4.3% of the instants when one
        thread alone ran; each actor has its own mutexes) */
-    /* (hookshot: 4096; at 1024 obj_lookup was still 2.2% of OoT's game threads outdoors) */
-    /* (hookshot, 10/11, MEASURED, not kept: 32768 entries (a table per thread made at its first call) for these 4096. In the
-       Kokiri village obj_lookup is the main thread's busiest leaf while the frame's commands are generated (5.3% of its running
-       time, hs800), but the bigger cache gave nothing: 52.1 and 50.7 fps with it, 53.1 without (hs880 / hs882 / hs881)) */
-    static _Thread_local struct { uint64_t key; Obj *o; } cache[4096];
+    /* (hookshot: 4096 entries as 1024 4-way sets (64 B = one cache line per set) with a 64-bit Murmur3 mix so power-of-two actor
+       slab strides do not alias onto the same slot at the same 64 KB per-thread footprint) */
+    typedef struct { uint64_t key; Obj *o; } Entry;
+    static _Thread_local Entry cache[1024][4];
     static int off = -1;
-    if (off < 0) off = env_on("HOS_NO_OBJ_CACHE");
-    if (!off) {
-        const unsigned i = (unsigned)((key * 0x9E3779B97F4A7C15ULL) >> 52);
-        Obj *o = cache[i].o;
-        if (cache[i].key == key && o && __atomic_load_n(&o->key, __ATOMIC_RELAXED) == key &&
-            __atomic_load_n(&o->kind, __ATOMIC_ACQUIRE) == kind)
-            return o;
-        o = obj_lookup(key, kind);
-        cache[i].key = key, cache[i].o = o;
+    int disabled = __atomic_load_n(&off, __ATOMIC_RELAXED);
+    if (disabled < 0) __atomic_store_n(&off, disabled = env_on("HOS_NO_OBJ_CACHE"), __ATOMIC_RELAXED);
+    if (!disabled) {
+        uint64_t h = key ^ (key >> 33);
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        Entry *s = cache[h >> 54];
+        for (int w = 0; w < 4; w++) {
+            if (s[w].key == key) {
+                Obj *o = s[w].o;
+                if (o && __atomic_load_n(&o->key, __ATOMIC_RELAXED) == key &&
+                    __atomic_load_n(&o->kind, __ATOMIC_ACQUIRE) == kind)
+                    return o;
+                o = obj_lookup(key, kind);
+                s[w].o = o;
+                return o;
+            }
+        }
+        Obj *o = obj_lookup(key, kind);
+        s[3] = s[2];
+        s[2] = s[1];
+        s[1] = s[0];
+        s[0].key = key, s[0].o = o;
         return o;
     }
     return obj_lookup(key, kind);
@@ -324,9 +338,10 @@ static Obj *obj_nockpt(uint64_t key, int kind) {
 
 static Obj *obj_lookup(uint64_t key, int kind) {
     static int locked_reads = -1;
-    if (locked_reads < 0) locked_reads = env_on("HOS_SYNC_TABLE_LOCK");
+    int lr = __atomic_load_n(&locked_reads, __ATOMIC_RELAXED);
+    if (lr < 0) __atomic_store_n(&locked_reads, lr = env_on("HOS_SYNC_TABLE_LOCK"), __ATOMIC_RELAXED);
     Obj *o;
-    if (!locked_reads) {
+    if (!lr) {
         if ((o = find_unlocked(key, kind))) return o;
     } else {
         AcquireSRWLockShared(&table_lock);
@@ -409,9 +424,12 @@ static int mw_watch_incomplete;   /* failed registration: keep old global wakes 
 /* A negative lookup without taking every event producer through mw_lock.
    The exact table still resolves collisions. Only its writer updates the
    counters, once per distinct key, under mw_lock. */
-static unsigned mw_watch_buckets[256];
+static unsigned mw_watch_buckets[4096];
 static unsigned mw_watch_bucket(uint64_t key) {
-    return (unsigned)((key * 0x9E3779B97F4A7C15ULL) >> 56);
+    uint64_t h = key ^ (key >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (unsigned)(h >> 52);
 }
 static int mw_watched_at_locked(uint64_t key) {
     for (int i = 0; i < mw_nwatched; i++)
@@ -444,13 +462,17 @@ static void mw_watch_remove_locked(uint64_t key) {
    context switches. The check is under mw_lock, as Link and WaitAny's scan are: a link before it is seen here, one after
    it is followed by a scan that sees the stored state. HOS_MW_WAKE=all: every change, as before */
 static void poke_multiwait(Obj *o) {
-    static _Thread_local int all = -1;
-    if (all < 0) all = getenv("HOS_MW_WAKE") && !strcmp(getenv("HOS_MW_WAKE"), "all");
+    static int all = -1;
+    int a = __atomic_load_n(&all, __ATOMIC_RELAXED);
+    if (a < 0) {
+        const char *e = getenv("HOS_MW_WAKE");
+        __atomic_store_n(&all, a = (e && !strcmp(e, "all")), __ATOMIC_RELAXED);
+    }
     if (!__atomic_load_n(&mw_waiting, __ATOMIC_SEQ_CST)) return;
-    if (!all && o && !__atomic_load_n(&mw_watch_incomplete, __ATOMIC_SEQ_CST) &&
+    if (!a && o && !__atomic_load_n(&mw_watch_incomplete, __ATOMIC_SEQ_CST) &&
         !__atomic_load_n(&mw_watch_buckets[mw_watch_bucket(o->key)], __ATOMIC_SEQ_CST)) return;
     AcquireSRWLockExclusive(&mw_lock);
-    const int wake = all || __atomic_load_n(&mw_watch_incomplete, __ATOMIC_RELAXED) || !o || mw_watched_at_locked(o->key) >= 0;
+    const int wake = a || __atomic_load_n(&mw_watch_incomplete, __ATOMIC_RELAXED) || !o || mw_watched_at_locked(o->key) >= 0;
     ReleaseSRWLockExclusive(&mw_lock);
     if (wake) WakeAllConditionVariable(&mw_cv);
 }
@@ -496,7 +518,7 @@ static void spin_until_set(Obj *o, volatile int *flag) {
     if (__atomic_load_n(flag, __ATOMIC_RELAXED) > 0 || !spin_begin(o, &misses)) return;
     const int64_t end = hos_now_ns() + hos_spin_ns();
     for (;;) {
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < 64; i++) {
             if (__atomic_load_n(flag, __ATOMIC_RELAXED) > 0) {
                 spin_end(o, misses, 1);
                 return;
@@ -514,7 +536,7 @@ static void spin_until_free(Obj *o) {
     if (!__atomic_load_n(&o->owner, __ATOMIC_RELAXED) || !spin_begin(o, &misses)) return;
     const int64_t end = hos_now_ns() + hos_spin_ns();
     for (;;) {
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < 64; i++) {
             if (!__atomic_load_n(&o->owner, __ATOMIC_RELAXED)) {
                 spin_end(o, misses, 1);
                 return;
@@ -591,8 +613,9 @@ static void mutex_lock_owed(Obj *m, uint64_t guest, int owed) {
 }
 static int handoff_on(void) {   /* HOS_NO_HANDOFF=1: the old way (any thread may take a mutex a signal's waiter is owed) */
     static int v = -1;
-    if (v < 0) v = env_on("HOS_NO_HANDOFF") ? 0 : 1;
-    return v;
+    int on = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (on < 0) __atomic_store_n(&v, on = (env_on("HOS_NO_HANDOFF") ? 0 : 1), __ATOMIC_RELAXED);
+    return on;
 }
 /* a waiter counted in for SignalConditionVariable's check, before it takes cv->lk: a signal that reads 0 then came
    before this waiter started to wait. Counted after cv->lk instead, a signal made without the guest mutex could read 0
@@ -1300,7 +1323,10 @@ static int queue_put(Obj *q, uint64_t v, int jam, int try_only) {
     AcquireSRWLockExclusive(&q->lk);
     while (q->qlen == q->qcap) {
         if (try_only) { ReleaseSRWLockExclusive(&q->lk); return 0; }
+        const unsigned life = __atomic_load_n(&q->life, __ATOMIC_RELAXED);
+        q->readers++;
         hos_cv_sleep(&q->cv, &q->lk, INFINITE);
+        if (__atomic_load_n(&q->life, __ATOMIC_RELAXED) == life && q->readers > 0) q->readers--;
     }
     if (jam) {
         q->qhead = (q->qhead + q->qcap - 1) % q->qcap;
@@ -1310,8 +1336,9 @@ static int queue_put(Obj *q, uint64_t v, int jam, int try_only) {
     }
     __atomic_store_n(&q->qlen, q->qlen + 1, __ATOMIC_RELEASE);
     if (wake_lat_on()) q->sig_ns = hos_now_ns();
+    const int wake = q->mwait > 0;
     ReleaseSRWLockExclusive(&q->lk);
-    WakeAllConditionVariable(&q->cv);
+    if (wake) WakeAllConditionVariable(&q->cv);
     poke_multiwait(q);
     return 1;
 }
@@ -1330,12 +1357,20 @@ static int queue_get(Obj *q, uint64_t *out, int take, int64_t timeout_ns) {
     AcquireSRWLockExclusive(&q->lk);
     const int spun = !was_set && q->qlen;
     while (!q->qlen) {
-        if (timeout_ns == 0 || (timeout_ns > 0 && !wait_until(q, deadline))) {
+        if (timeout_ns == 0) {
             ReleaseSRWLockExclusive(&q->lk);
             if (chain) hos_chain_note(HOS_CHAIN_WOKE, q->key, 0);
             return 0;
         }
-        if (timeout_ns < 0) hos_cv_sleep(&q->cv, &q->lk, INFINITE);
+        const unsigned life = __atomic_load_n(&q->life, __ATOMIC_RELAXED);
+        q->mwait++;
+        const int ok = timeout_ns > 0 ? wait_until(q, deadline) : (hos_cv_sleep(&q->cv, &q->lk, INFINITE), 1);
+        if (__atomic_load_n(&q->life, __ATOMIC_RELAXED) == life && q->mwait > 0) q->mwait--;
+        if (!ok) {
+            ReleaseSRWLockExclusive(&q->lk);
+            if (chain) hos_chain_note(HOS_CHAIN_WOKE, q->key, 0);
+            return 0;
+        }
         slept = 1;
     }
     if (timeout_ns != 0 && wake_lat_on()) wake_lat_note(slept ? 2 : spun ? 1 : 0, slept ? hos_now_ns() - q->sig_ns : 0);
@@ -1344,10 +1379,11 @@ static int queue_get(Obj *q, uint64_t *out, int take, int64_t timeout_ns) {
         q->qhead = (q->qhead + 1) % q->qcap;
         __atomic_store_n(&q->qlen, q->qlen - 1, __ATOMIC_RELEASE);
     }
+    const int wake = take && q->readers > 0;
     ReleaseSRWLockExclusive(&q->lk);
     if (chain) hos_chain_note(HOS_CHAIN_WOKE, q->key, 0);
     if (take) {
-        WakeAllConditionVariable(&q->cv);
+        if (wake) WakeAllConditionVariable(&q->cv);
         poke_multiwait(q);
     }
     return 1;

@@ -40,12 +40,15 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KIT = os.path.join(ROOT, "third_party", "a64-kit")
+sys.path.insert(0, os.path.join(ROOT, "nx2"))
 sys.path.insert(0, os.path.join(KIT, "lift"))
 sys.path.insert(0, os.path.join(KIT, "tools"))
 os.environ["A64_FASTFP"] = "1"
 os.environ.pop("A64_FASTFP_MIN", None)
 import a64_lift as L  # noqa: E402
+import fastvec  # noqa: E402
 import toolchain  # noqa: E402
+fastvec.install()
 
 
 def fail(msg):
@@ -55,7 +58,13 @@ def fail(msg):
 def check_python():
     ok = ["c->x[8]=recomp_load64(c,c->x[3] + 0);",
           "{ recomp_ldp64(c,(c->x[2]+0ULL),&c->vreg[1][0],&c->vreg[1][1]); }",
+          "{ a64_vld16(c->vreg[1],(c->x[2]+0ULL)); }",
+          "a64_vdup(c->vreg[2],c->vreg[1],0,4,1);",
+          "a64_tbl1(c->vreg[3],c->vreg[1],c->vreg[2],1);",
+          "A64_EXT16(c->vreg[3],c->vreg[1],c->vreg[2],4);",
+          "A64_EXT8(c->vreg[3],c->vreg[1],c->vreg[2],2);",
           "a64_vfpx_mul32(c,c->vreg[3],c->vreg[1],c->vreg[2],4);",
+          "{ uint32_t _m; memcpy(&_m,(const uint8_t*)c->vreg[2]+8,4); a64_vfpx_mul32_elem(c,c->vreg[3],c->vreg[1],_m); }",
           "{ if (!a64_fcmp32(c,c->vreg[0],a64_vzero)) { if(c->fpcr & (1ULL<<24)) { c->fpsr|=128; } } }",
           "{ uint8_t _s[16]; memcpy(_s,c->vreg[3],16); a64_vst16(c->vreg[4],_s); }"]
     bad = ["recomp_store64(c,c->x[1] + 8,c->x[2]);",
@@ -75,13 +84,23 @@ def check_python():
     text, n = L.ff_region(few)
     if n or text != "\n".join(t for _, t in few):
         fail("a run below the minimum must stay the exact text")
-    text, n = L.ff_region(few + [(0x2000, "c->x[5] = c->x[5] + 1; a64_vfpx_mul32(c,c->vreg[7],c->vreg[1],c->vreg[2],4);")])
+    text, n = L.ff_region(few[:-1] + [
+        (0x1f00, "{ a64_vld16(c->vreg[1],(c->x[2]+0ULL)); }"),
+        (0x1f04, "{ uint32_t _m; memcpy(&_m,(const uint8_t*)c->vreg[2]+8,4); a64_vfpx_mul32_elem(c,c->vreg[6],c->vreg[1],_m); }"),
+        (0x2000, "c->x[5] = c->x[5] + 1; a64_vfpx_mul32(c,c->vreg[7],c->vreg[1],c->vreg[2],4);")])
     if n != L.ff_min():
         fail("ops made fast: %d, not %d" % (n, L.ff_min()))
-    for need in ("a64_ff_vadd32(", "a64_ff_vmul32(", "_ffx5 = c->x[5]", "c->x[5] = _ffx5", "_ffv70 = c->vreg[7][0]",
-                 "c->vreg[1][1] = _ffv11", "c->fpsr = _ffsr", "a64_vfpx_add32(", "L_ff_00001000:;"):
+    for need in ("a64_ff_vadd32(", "a64_ff_vmul32(", "a64_ff_vmul32_elem(", "_ffx5 = c->x[5]", "c->x[5] = _ffx5",
+                 "_ffv70 = c->vreg[7][0]", "c->vreg[1][1] = _ffv11", "c->fpsr = _ffsr", "a64_vfpx_add32(",
+                 "a64_vfpx_mul32_elem(", "L_ff_00001000:;"):
         if need not in text:
             fail("the region text has no %r" % need)
+    hot = L.hot_text("{ uint32_t _m; memcpy(&_m,(const uint8_t*)c->vreg[2]+8,4); a64_vfpx_mul32_elem(c,c->vreg[6],c->vreg[1],_m); }")
+    if "a64_vfpx_nat_mul32_elem(c," not in hot:
+        fail("hot_text did not convert a64_vfpx_mul32_elem: %s" % hot)
+    nat_hdr = L.native_header({("mul32", "fma32", 2, 3)})
+    if "a64_vfpx_nat_mul32_elem(" not in nat_hdr or "#define a64_vfpx_nat_mul32_elem a64_vfpx_mul32_elem" not in nat_hdr:
+        fail("native_header is missing a64_vfpx_nat_mul32_elem")
     print("fastfp regions: python checks passed")
 
 
@@ -101,6 +120,8 @@ OPS = ["a64_vfpx_mul32(c,c->vreg[0],c->vreg[0],c->vreg[1],4);",                 
        # (hookshot) FMSUB s8, s9, s10, s11 as the lifter emits it: v8 = v11 - v9 * v10 (a64_ff_fma32_fma32)
        "{ uint64_t _a=0,_b=0,_z=0,_v; memcpy(&_a,c->vreg[9],4);memcpy(&_b,c->vreg[10],4);memcpy(&_z,c->vreg[11],4);"
        "_a^=0x80000000ULL;_v=a64_fpx_fma32_fma32(c,_a,_b,_z);c->vreg[8][0]=_v;c->vreg[8][1]=0;}",
+       # (hookshot) FMUL v12.4s, v1.4s, v3.s[2] as nx2/fastvec.py lifts it (a64_ff_vmul32_elem)
+       "{ uint32_t _m; memcpy(&_m,(const uint8_t*)c->vreg[3]+8,4); a64_vfpx_mul32_elem(c,c->vreg[12],c->vreg[1],_m); }",
        "c->x[5] = c->x[5] + 1;"]
 
 DRIVER = r"""
@@ -125,6 +146,11 @@ static uint64_t B(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
     float a[4], b[4], r[4] = {0}; (void)c; note(); memcpy(a, n, 16); memcpy(b, m, 16); \
     for (int j = 0; j < k; j++) r[j] = a[j] op b[j]; memcpy(d, r, 16); }
 VOP(add32, +) VOP(sub32, -) VOP(mul32, *)
+static void a64_vfpx_mul32_elem(Ctx *c, uint64_t *d, const uint64_t *n, uint32_t m) {
+    float a[4], r[4] = {0}, fm = F(m); (void)c; note(); memcpy(a, n, 16);
+    for (int j = 0; j < 4; j++) r[j] = a[j] * fm;
+    memcpy(d, r, 16);
+}
 static uint64_t a64_fpx_add32_add32(Ctx *c, uint64_t a, uint64_t b) { (void)c; note(); return B(F(a) + F(b)); }
 static uint64_t a64_fpx_sub32_sub32(Ctx *c, uint64_t a, uint64_t b) { (void)c; note(); return B(F(a) - F(b)); }
 static uint64_t a64_fpx_mul32_fma32(Ctx *c, uint64_t a, uint64_t b, uint64_t z) { (void)c; (void)z; note(); return B(F(a) * F(b)); }
@@ -151,6 +177,8 @@ static void reference(Ctx *c) {
     memset(r, 0, 16); r[0] = sqrtf(v3[0]); memcpy(c->vreg[7], r, 16);
     { float a, b, z; memcpy(&a, c->vreg[9], 4); memcpy(&b, c->vreg[10], 4); memcpy(&z, c->vreg[11], 4);
       c->vreg[8][0] = B(fmaf(-a, b, z)); c->vreg[8][1] = 0; }
+    for (int j = 0; j < 4; j++) r[j] = v1[j] * v3[2];
+    memcpy(c->vreg[12], r, 16);
     c->x[5] += 1;
 }
 static uint64_t rng = 20261111;
@@ -161,7 +189,7 @@ static void set(Ctx *c, int v, uint32_t a, uint32_t b, uint32_t d, uint32_t e) {
     uint32_t l[4] = {a, b, d, e}; memcpy(c->vreg[v], l, 16); }
 static void fresh(Ctx *c, uint64_t fpcr) {
     memset(c, 0, sizeof *c); c->fpcr = fpcr; c->fpsr = 0x10; c->x[5] = 41;
-    for (int v = 0; v < 12; v++) set(c, v, normal(), normal(), normal(), 0x3f800000u + (rnd() & 0xfffu));
+    for (int v = 0; v < 13; v++) set(c, v, normal(), normal(), normal(), 0x3f800000u + (rnd() & 0xfffu));
     c->vreg[3][0] &= ~0x80000000ULL; }   /* (v3's lane 0 is square-rooted: not negative) */
 static int run(Ctx *c) { exact_calls = 0; cur = c; region(c); return exact_calls; }
 static int bad;
@@ -183,6 +211,14 @@ int main(void) {
     must_fall_back("two NaNs (a NaN result: the exact copy flags it as Arm does)", &c);
     fresh(&c, 0); set(&c, 0, 0, 0x3f800000u, 0x3f800000u, 0x3f800000u); set(&c, 1, 0x7f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u);
     must_fall_back("0 * inf", &c);
+    fresh(&c, 0); set(&c, 1, 0x3f800000u, 0, 0x3f800000u, 0x3f800000u); set(&c, 3, 0x3f800000u, 0x3f800000u, 0x7f800000u, 0x3f800000u);
+    must_fall_back("0 * inf in FMUL by element", &c);
+    for (int fz = 0; fz < 2; fz++) {
+        fresh(&c, fz ? 0x01000000u : 0);
+        set(&c, 1, 0x3f800000u, 0xbf000001u, 0x3f800000u, 0x3f800000u);
+        set(&c, 3, 0x3f800000u, 0x3f800000u, 0x00fffffeu, 0x3f800000u);
+        must_fall_back(fz ? "FMUL by element rounded up to 2^-126, FZ" : "FMUL by element rounded up to 2^-126", &c);
+    }
     fresh(&c, 0); set(&c, 1, 0x00000123u, 0x3f800000u, 0x3f800000u, 0x3f800000u);
     must_fall_back("a denormal operand", &c);
     fresh(&c, 0x01000000u); set(&c, 0, 0x1c800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u); set(&c, 1, 0x1c800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u);

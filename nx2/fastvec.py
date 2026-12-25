@@ -268,12 +268,38 @@ static inline __attribute__((always_inline)) void a64_vfpx_mul32_elem(Ctx *c, ui
 }
 """
 
+FF_MUL32_ELEM = r"""static inline __attribute__((always_inline)) void a64_ff_vmul32_elem(Ctx *c, uint64_t *d, const uint64_t *n, uint32_t m) {
+    __m128 r;
+    (void)c;
+    A64_FF_OP("mulps", r, _mm_loadu_ps((const float *)n), _mm_castsi128_ps(_mm_set1_epi32((int)m)));
+    a64_ff_vguard_(r, 4, 1);
+    _mm_storeu_ps((float *)d, r);
+}
+"""
+
+NAT_MUL32_ELEM = r"""A64_NAT_INL void a64_vfpx_nat_mul32_elem(Ctx *c, uint64_t *d, const uint64_t *n, uint32_t m) {
+    const __m128i ai = _mm_loadu_si128((const __m128i *)n), bi = _mm_set1_epi32((int)m);
+    __m128i ri;
+    if (A64_NAT_OPEN(c)) {
+        const __m128 a = _mm_castsi128_ps(ai), b = _mm_castsi128_ps(bi);
+        const __m128 r = _mm_mul_ps(a, b);
+        const __m128 odd = _mm_andnot_ps(_mm_xor_ps(_mm_cmpunord_ps(a, a), _mm_cmpunord_ps(b, b)), _mm_cmpunord_ps(r, r));
+        if (RECOMP_LIKELY(!(_mm_movemask_ps(odd) & 15))) {
+            ri = _mm_castps_si128(r);
+            goto done;
+        }
+    }
+    ri = a64_vfpx_slow_mul32(c, ai, bi, 4);
+    done: _mm_storeu_si128((__m128i *)d, ri);
+}
+"""
+
 
 _installed = False
 
 
 def install():
-    """the wrappers above around the kit's vectorize_fpx, op_text and fpx_header, and its VFPX_MUL_HEADER's multiply. Once"""
+    """the wrappers above around the kit's vectorize_fpx, op_text, fpx_header and native_header, and its fastfp/hot tables. Once"""
     global _installed
     if _installed:
         return
@@ -282,7 +308,25 @@ def install():
         raise SystemExit("fastvec: the kit's VFPX_MUL_HEADER no longer holds a64_vfpx_mul32 as nx2/fastvec.py's KIT_MUL32 has it: "
                          "the kit changed; bring KIT_MUL32 and NEW_MUL32 in line with it")
     a64_lift.VFPX_MUL_HEADER = a64_lift.VFPX_MUL_HEADER.replace(KIT_MUL32, NEW_MUL32)
+    a64_lift.FF_PURE.update(("a64_vld16", "a64_vdup", "a64_tbl1", "A64_EXT16", "A64_EXT8"))
+    ff_old = r"\ba64_vfpx_(add32|sub32|mul32)\("
+    if a64_lift.FF_CONV.pattern.count(ff_old) != 1:
+        raise SystemExit("fastvec: the kit's FF_CONV no longer holds %s once" % ff_old)
+    a64_lift.FF_CONV = re.compile(a64_lift.FF_CONV.pattern.replace(ff_old, r"\ba64_vfpx_(add32|sub32|mul32_elem|mul32)\("))
+    ff_v = 'A64_FF_V(mul32, "mulps", 1)\n'
+    ff_def = "#define a64_ff_vmul32 a64_vfpx_mul32\n"
+    if a64_lift.FASTFP_HEADER.count(ff_v) != 1 or a64_lift.FASTFP_HEADER.count(ff_def) != 1:
+        raise SystemExit("fastvec: FASTFP_HEADER no longer holds mul32's entry once")
+    a64_lift.FASTFP_HEADER = a64_lift.FASTFP_HEADER.replace(ff_v, ff_v + FF_MUL32_ELEM).replace(
+        ff_def, ff_def + "#define a64_ff_vmul32_elem a64_vfpx_mul32_elem\n")
+    hot_old = r"\ba64_vfpx_(add32|sub32|mul32)\(c,"
+    if a64_lift.HOT_VFPX.pattern != hot_old:
+        raise SystemExit("fastvec: the kit's HOT_VFPX changed from %s" % hot_old)
+    a64_lift.HOT_VFPX = re.compile(r"\ba64_vfpx_(add32|sub32|mul32_elem|mul32)\(c,")
+    a64_lift._ff_joins.clear()
+    a64_lift._ff_convs.clear()
     base_vfpx, base_op_text, base_header = a64_lift.vectorize_fpx, a64_lift.op_text, a64_lift.fpx_header
+    base_native = a64_lift.native_header
 
     def vectorize_fpx(text):
         text = base_vfpx(vectorize_bytes(text))
@@ -300,4 +344,16 @@ def install():
             raise SystemExit("fastvec: a64_fpx.h no longer holds the kit's VSET_HEADER once: where its helpers go")
         return text.replace(at, at + VBYTE_HEADER + "\n" + VMOVE_HEADER + "\n")
 
+    def native_header(used):
+        text = base_native(used)
+        if ("mul32", "fma32", 2, 3) not in used:
+            return text
+        vec_at = "A64_NAT_VEC(mul32, _mm_mul_ps, 15)\n"
+        def_at = "#define a64_vfpx_nat_mul32 a64_vfpx_mul32\n"
+        if text.count(vec_at) != 1 or text.count(def_at) != 1:
+            raise SystemExit("fastvec: native_header no longer holds mul32's native vector entry once")
+        return text.replace(vec_at, vec_at + NAT_MUL32_ELEM).replace(
+            def_at, def_at + "#define a64_vfpx_nat_mul32_elem a64_vfpx_mul32_elem\n")
+
     a64_lift.vectorize_fpx, a64_lift.op_text, a64_lift.fpx_header = vectorize_fpx, op_text, fpx_header
+    a64_lift.native_header = native_header

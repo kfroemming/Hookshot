@@ -771,11 +771,21 @@ int hos_thread_serial(const HosThread *t) { return t && __atomic_load_n(&t->seri
 enum { SHORT_SLEEP_TIMER_THREADS = 6 };
 static int process_threads(void) {
     int threads = 0;
-#if defined(_WIN32)   /* (measured on Windows only) */
+#if defined(_WIN32)   /* (measured on Windows; POSIX reads the startup affinity mask below) */
     /* (with more than one processor group the mask is one group's, not the process's: not known then) */
     DWORD_PTR proc = 0, sys = 0;
     if (GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys))
         threads = __builtin_popcountll((uint64_t)proc);
+#elif !defined(__EMSCRIPTEN__)
+    DWORD_PTR proc = 0, sys = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) && proc)
+        threads = __builtin_popcountll((uint64_t)proc);
+#ifdef _SC_NPROCESSORS_ONLN
+    else {
+        const long n = sysconf(_SC_NPROCESSORS_ONLN);
+        if (n > 0) threads = (int)n;
+    }
+#endif
 #endif
     return threads;
 }
@@ -1268,18 +1278,34 @@ void hos_thread_pin(void *h, const char *name) {
 uint64_t hos_ticks(void) { return recomp_cntpct(NULL); }
 
 int64_t hos_now_ns(void) {
-    static LARGE_INTEGER freq;
-    static int64_t ns_per_tick;
-    LARGE_INTEGER now;
-    if (!freq.QuadPart) {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        ns_per_tick = 1000000000LL % f.QuadPart == 0 ? 1000000000LL / f.QuadPart : 0;
-        freq = f;
+    static uint64_t q_whole, q_frac;
+    static int64_t freq_hz;
+    int64_t f = __atomic_load_n(&freq_hz, __ATOMIC_ACQUIRE);
+    if (!f) {
+        LARGE_INTEGER li;
+        QueryPerformanceFrequency(&li);
+        f = li.QuadPart;
+        __atomic_store_n(&q_whole, (uint64_t)(1000000000ULL / (uint64_t)f), __ATOMIC_RELAXED);
+#ifdef __SIZEOF_INT128__
+        const uint64_t rem = 1000000000ULL % (uint64_t)f;
+        __atomic_store_n(&q_frac, rem ? (uint64_t)((((__uint128_t)rem << 64) + (uint64_t)f - 1) / (uint64_t)f) : 0,
+                         __ATOMIC_RELAXED);
+#else
+        __atomic_store_n(&q_frac, 1000000000ULL % (uint64_t)f == 0 ? 0 : 1, __ATOMIC_RELAXED);
+#endif
+        __atomic_store_n(&freq_hz, f, __ATOMIC_RELEASE);
     }
+    LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    if (ns_per_tick) return (int64_t)now.QuadPart * ns_per_tick;
-    return (int64_t)((now.QuadPart / freq.QuadPart) * 1000000000LL + (now.QuadPart % freq.QuadPart) * 1000000000LL / freq.QuadPart);
+    const uint64_t ticks = (uint64_t)now.QuadPart;
+    const uint64_t whole = __atomic_load_n(&q_whole, __ATOMIC_RELAXED);
+    const uint64_t frac = __atomic_load_n(&q_frac, __ATOMIC_RELAXED);
+#ifdef __SIZEOF_INT128__
+    return (int64_t)(ticks * whole + (frac ? (uint64_t)(((__uint128_t)ticks * frac) >> 64) : 0));
+#else
+    if (!frac) return (int64_t)(ticks * whole);
+    return (int64_t)((now.QuadPart / f) * 1000000000LL + (now.QuadPart % f) * 1000000000LL / f);
+#endif
 }
 
 static void sleep_ns(int64_t ns, int guest);

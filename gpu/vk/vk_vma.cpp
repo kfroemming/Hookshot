@@ -593,6 +593,7 @@ bool create_buffer_cached(uint64_t size, VkBufferUsageFlags usage, VkBuffer& buf
     tag_mapped(info, mem_kind_tag);
     note_alloc(allocation, mem_kind_tag);
     if (mapped && !info.pMappedData) {
+        note_free(allocation);
         vmaDestroyBuffer(vma, buffer, allocation);
         buffer = VK_NULL_HANDLE;
         allocation = nullptr;
@@ -777,8 +778,9 @@ bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* block_free) {
 namespace {
 std::atomic<uint32_t> budget_frame{0};   // (VMA's frame index: a new one makes it ask the driver for the budgets again)
 }
+void vram_budget_tick() { vmaSetCurrentFrameIndex(vma, ++budget_frame); }
 bool vram_usage_now(uint64_t* used, uint64_t* budget) {
-    vmaSetCurrentFrameIndex(vma, ++budget_frame);
+    vram_budget_tick();
     return vram_usage(used, budget) && dev.memory_budget;
 }
 // (hookshot) whether an allocation sits in a device-local heap (vk_memory.cpp radv_import_headroom leaves those alone)

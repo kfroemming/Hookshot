@@ -204,12 +204,62 @@ class MarkGroupsTests(unittest.TestCase):
         self.assertIn("    recomp_store64(c,c->x[31] + 8,c->x[5]);", out)
 
     def test_no_group_leaves_the_text_as_it_was(self):
-        for body in (("    recomp_store64(c,c->x[19] + 0,c->x[1]);", "    TAILCALL(f_80000100);"),
-                     # (a function with locals, A64_LOCAL_REGS: left alone)
-                     ("    uint64_t x19_ = c->x[19];", "    recomp_store64(c,x19_ + 0,c->x[1]);",
-                      "    recomp_store64(c,c->x[20] + 0,c->x[1]);", "    recomp_store64(c,c->x[20] + 8,c->x[1]);")):
-            text = "\n".join((HEAD,) + body + ("}",))
-            self.assertEqual(a64_lift.mark_groups(text), text)
+        text = "\n".join((HEAD, "    recomp_store64(c,c->x[19] + 0,c->x[1]);", "    TAILCALL(f_80000100);", "}"))
+        self.assertEqual(a64_lift.mark_groups(text), text)
+        # (A64_NO_LOCAL_MARKS=1: a function with locals is left alone, as before nx2/mark_locals.py)
+        loc = "\n".join((HEAD, "    uint64_t x19_ = c->x[19];", "    recomp_store64(c,x19_ + 0,c->x[1]);",
+                         "    recomp_store64(c,c->x[20] + 0,c->x[1]);", "    recomp_store64(c,c->x[20] + 8,c->x[1]);", "}"))
+        with mock.patch.dict(os.environ, {"A64_NO_LOCAL_MARKS": "1"}):
+            self.assertEqual(a64_lift.mark_groups(loc), loc)
+
+    def test_localized_functions_coalesce_local_and_context_bases(self):
+        loc_mark = lambda reg, lo, n: "    A64_MARK((x%d_ + (uint64_t)(int64_t)(%d)), %d);" % (reg, lo, n)
+        out = run("    uint64_t x8_ = c->x[8], x19_ = c->x[19], x31_ = c->x[31];",
+                  "    uint8_t fn_ = c->n, fz_ = c->z, fc_ = c->c, fv_ = c->v;",
+                  "    recomp_store64(c,x19_ + 8,c->x[1]);",
+                  "    { a64_vld16(c->vreg[1],(x8_+0ULL)); }",
+                  "    a64_vdup(c->vreg[2],c->vreg[1],0,4,1);",
+                  "    recomp_store32(c,x19_ + 16,c->x[2]);",
+                  "    { uint64_t _b=x19_; int64_t _o=24; recomp_stp64(c,(_b+_o),c->x[3],c->x[4]); }",
+                  "    recomp_store64(c,c->x[20] + 0,c->x[1]);",
+                  "    recomp_store64(c,c->x[20] + 8,c->x[2]);",
+                  "    recomp_store64(c,x31_ + 8,c->x[5]);",
+                  "    recomp_store64(c,x31_ + 16,c->x[5]);",
+                  "    c->x[19] = x19_; TAILCALL(f_80000100);")
+        self.assertIn("    recomp_store64_sp(c,x19_ + 8,c->x[1]);", out)
+        self.assertIn("    recomp_store32_sp(c,x19_ + 16,c->x[2]);", out)
+        self.assertIn("    { uint64_t _b=x19_; int64_t _o=24; recomp_stp64_sp(c,(_b+_o),c->x[3],c->x[4]); }", out)
+        self.assertIn(loc_mark(19, 8, 32), out)
+        self.assertIn(mark(20, 0, 16), out)
+        self.assertIn("    recomp_store64(c,x31_ + 8,c->x[5]);", out)
+        # idempotent on a localized function
+        full = "\n".join([HEAD] + out + ["}"])
+        self.assertEqual(a64_lift.mark_groups(full), full)
+
+        # Every write to a localized base (including &x8_ in LDP) flushes before the write
+        for write in ("    x8_ = x8_ + 16;", "    x8_ += 16;", "    x8_++;", "    --x8_;",
+                      "    { uint64_t _p0,_p1; recomp_ldp64(c,x9_ + 0,&x8_,&_p1); }"):
+            wout = run("    uint64_t x8_ = c->x[8], x9_ = c->x[9];",
+                       "    recomp_store64(c,x8_ + 0,c->x[1]);",
+                       "    recomp_store64(c,x8_ + 8,c->x[2]);",
+                       write,
+                       "    recomp_store64(c,x8_ + 0,c->x[3]);",
+                       "    return;")
+            self.assertEqual(wout[3], loc_mark(8, 0, 16), write)
+            self.assertEqual(wout[4], write)
+            self.assertEqual(wout[5], "    recomp_store64(c,x8_ + 0,c->x[3]);", write)
+
+        # Bare localized STLR / LDAR end the run
+        for barrier in ("    recomp_store32(c,x3_,c->x[4]);", "    c->x[5] = recomp_load32(c,x3_);"):
+            bout = run("    uint64_t x3_ = c->x[3], x21_ = c->x[21];",
+                       "    recomp_store32(c,x21_ + 0,c->x[1]);",
+                       "    recomp_store32(c,x21_ + 4,c->x[2]);",
+                       barrier,
+                       "    recomp_store32(c,x21_ + 8,c->x[3]);",
+                       "    return;")
+            self.assertEqual(bout[3], loc_mark(21, 0, 8), barrier)
+            self.assertEqual(bout[4], barrier)
+            self.assertEqual(bout[5], "    recomp_store32(c,x21_ + 8,c->x[3]);", barrier)
 
     def test_twice_is_once(self):
         """its own marks are not run ends: a group the first pass found too wide is not split by them on a second pass"""
