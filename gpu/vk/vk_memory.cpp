@@ -1464,6 +1464,7 @@ bool cap_fit() {
 uint64_t cap_now_ms() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+thread_local uint64_t cap_retire_fit_ms = 0;
 // (hookshot, RX_VK_CAP_FREE_ASYNC, on; =0: as before) A capture buffer let go past the spares is destroyed on a thread of its
 // own, not on the thread that retired it (the replay's take, holding pools_mu): freeing a 64-256 MB host-cached memory object is
 // the driver unmapping and releasing every page of it. Only buffers the GPU is done with get here (a retire waits for that), and
@@ -1510,9 +1511,11 @@ void destroy_buffer_later(VkBuffer buffer, VmaAllocation alloc) {
     }
     cap_gone_cv.notify_one();
 }
-void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size, bool from_worker = false, uint64_t fit_ms = 0) {
+void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size, bool from_worker = false) {
     FreeBuf old[12];
     int n_old = 0;
+    const uint64_t fit_ms = cap_retire_fit_ms;
+    cap_retire_fit_ms = 0;
     const uint64_t now = cap_now_ms();
     const uint64_t put_ms = fit_ms ? fit_ms : now;
     {
@@ -1578,11 +1581,11 @@ void cap_buf_retire(std::map<uint32_t, CapBuf>::iterator it) {
     if (it->second.hash && cap_hash_free.size() < 32) cap_hash_free.push_back(std::move(it->second.hash));
     cap_bytes -= it->second.size;
     cap_used -= it->second.used;
-    const uint64_t keep_ms = (it->second.fit_ms && it->second.size >= (32ull << 20) &&
-                              it->second.size > 2 * cap_buf_size(std::max<uint64_t>(it->second.used, 1)))
-                                 ? it->second.fit_ms
-                                 : 0;
-    cap_buf_free(it->second.buffer, it->second.alloc, it->second.map, it->second.size, false, keep_ms);
+    cap_retire_fit_ms = (it->second.fit_ms && it->second.size >= (32ull << 20) &&
+                         it->second.size > 2 * cap_buf_size(std::max<uint64_t>(it->second.used, 1)))
+                            ? it->second.fit_ms
+                            : 0;
+    cap_buf_free(it->second.buffer, it->second.alloc, it->second.map, it->second.size);
     cap_bufs.erase(it);
 }
 void cap_free_trim(uint64_t keep_bytes) {
@@ -1724,7 +1727,8 @@ bool cap_buf_get(uint64_t need, VkBuffer& buffer, VmaAllocation& alloc, void*& m
 }
 std::vector<std::pair<uint64_t, uint64_t>> cap_ranges;   // (the mirrored pools the captures take, as of the last one)
 std::mutex cap_ranges_mu;
-uint64_t cap_ranges_ver = 1;   // (any of the captures' range lists changed: cap_ranges_mu)
+std::atomic<uint64_t> cap_ranges_ver{1};   // (any of the captures' range lists changed: cap_ranges_mu)
+void pools_gen_bump();
 // doc: docs/design.md#4-the-lessons-from-mkw-as-rules-here (rule 2: nothing the replay reads comes from live guest memory)
 // (and the game's pools up to RX_VK_CAPTURE_POOL_MB (default 64; 0: none) from when they are made, mirrored or not:
 // pools are imported, and mirrored, at the replay's first binding of them, two presents behind the game, and the
@@ -1843,7 +1847,7 @@ void refresh_pool_ranges_locked() {   // (cap_ranges_mu held)
         }
     }
     all_pool_ranges = ranges_merged(std::move(every));
-    cap_ranges_ver++;
+    cap_ranges_ver++, pools_gen_bump();
     std::sort(v.begin(), v.end());
     std::vector<std::pair<uint64_t, uint64_t>> m;
     for (const auto& r : v) {
@@ -2094,7 +2098,7 @@ void cap_pool_born_now(uint64_t gpu, uint64_t size) {
         std::lock_guard lk(cap_ranges_mu);
         std::lock_guard ek(cap_excl_mu);
         cap_pool_born(all_pool_ranges, cap_excl, gpu, gpu + size);
-        cap_ranges_ver++;
+        cap_ranges_ver++, pools_gen_bump();
     }
     if (cap_only_gpu() == 1) {
         std::lock_guard bk(born_mu);
@@ -2849,10 +2853,11 @@ void copy_split(CopyPart whole, int64_t n) {
     const int helpers = capture_copy_helpers();
     if (!helpers || n < 128) { whole.i0 = 0, whole.i1 = n; return copy_part(whole); }
     const int k = helpers + 1;
-    int left = k - 1;
+    const int m = std::clamp<int>((int)(n / 64), k, 4 * k);
+    int left = m - 1;
     auto part = [&](int i) {
         CopyPart w = whole;
-        w.i0 = n * i / k, w.i1 = n * (i + 1) / k, w.left = &left;
+        w.i0 = n * i / m, w.i1 = n * (i + 1) / m, w.left = &left;
         return w;
     };
     {
@@ -2861,7 +2866,7 @@ void copy_split(CopyPart whole, int64_t n) {
             copy_helpers.started = true;
             for (int i = 0; i < helpers; i++) std::thread(copy_helper_main).detach();
         }
-        for (int i = 1; i < k; i++) copy_helpers.parts.push_back(part(i));
+        for (int i = 1; i < m; i++) copy_helpers.parts.push_back(part(i));
     }
     copy_helpers.cv.notify_all();
     copy_part(part(0));
@@ -3857,7 +3862,7 @@ void stamp_blocks_around(Pool& p, uint64_t guest) {   // (pools_mu held)
 struct LateFix { uint64_t dst, src, stamps; uint32_t count, after; };   // (shaders/late_fix.comp's Fix)
 static_assert(sizeof(LateFix) == 32, "late_fix.comp's Fix");
 std::vector<LateFix> late_fixes;   // (of the captures taken, for the next recording; pools_mu)
-struct LatePage {   // (a page with fixes: until they are done, a read of it on the CPU waits as before)
+struct LateSlot {
     uint64_t pool = 0, stamp_key = UINT64_MAX;   // (what its fixes read: the pool's shadow, its stamp block)
     VkBuffer shadow = VK_NULL_HANDLE, stamp_buf = VK_NULL_HANDLE;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -3870,7 +3875,16 @@ struct LatePage {   // (a page with fixes: until they are done, a read of it on 
     VmaAllocation fix_alloc = nullptr;                      // (fix_map's table)
     uint64_t fix_part = 0, fix_end = 0;                     // (fix_part: the recording part it was recorded in; fix_end: the table's bytes up to its last fix)
 };
+struct LatePage : LateSlot {   // (a page with fixes: until they are done, a read of it on the CPU waits as before)
+    std::vector<LateSlot> peers;   // (earlier captures' slots of this page still pending or in flight)
+};
 std::unordered_map<uint32_t, LatePage> late_pages;
+bool late_page_fixing(const LatePage& lp) {
+    if (!lp.fix_value || lp.fix_value > mem_completed) return true;
+    for (const LateSlot& s : lp.peers)
+        if (!s.fix_value || s.fix_value > mem_completed) return true;
+    return false;
+}
 // (pools_mu held; the slots all taken) the snapshots of pages not late for a whole copy in kSnapIdle recordings given back:
 // none whose slot a recording not done yet writes or reads (used: its whole copies, and the fixes late_fix_emit recorded), and
 // none with a late page whose fix is not recorded yet or not done (late_fixes still to be recorded read its slot)
@@ -3878,7 +3892,7 @@ void snap_pages_reclaim() {
     for (auto it = snap_pages.begin(); it != snap_pages.end();) {
         const SnapPage& s = it->second;
         const auto lp = late_pages.find(it->first);
-        const bool fixing = lp != late_pages.end() && (!lp->second.fix_value || lp->second.fix_value > mem_completed);
+        const bool fixing = lp != late_pages.end() && late_page_fixing(lp->second);
         if (fixing || s.used > mem_completed || s.late + kSnapIdle > mem_rec_value) {
             ++it;
             continue;
@@ -3975,9 +3989,15 @@ bool late_fix_build(Capture& c) {
             if (why >= 0 && why != 2 && why != 3 && why != 4 && why != 5) break;   // (no stamps or shadow yet: the rest looked at, to make them)
             if (!copied[i]) continue;
             const uint64_t pg = c.pages[i], a = pg << kPageShift;
-            if (const auto lp = late_pages.find((uint32_t)pg); lp != late_pages.end() && !lp->second.fix_value) {
-                fail(2);   // (an earlier capture's fix of it not recorded yet: one entry a page, so this one waits)
-                continue;
+            uint8_t* const slot_ptr = (uint8_t*)c.map + (uint64_t)i * 4096;
+            if (const auto lp = late_pages.find((uint32_t)pg); lp != late_pages.end()) {
+                bool same_dest = !lp->second.fix_value && lp->second.buffer == c.buffer && lp->second.slot == slot_ptr;
+                for (const LateSlot& s : lp->second.peers)
+                    same_dest |= !s.fix_value && s.buffer == c.buffer && s.slot == slot_ptr;
+                if (same_dest) {
+                    fail(2);   // (an earlier unrecorded fix targets this exact capture slot: no workgroup order between them)
+                    continue;
+                }
             }
             if (!p || a < p->lo || a >= p->hi) {
                 p = nullptr;
@@ -3994,7 +4014,8 @@ bool late_fix_build(Capture& c) {
             if (wb_direct.get(pg) > D) { fail(6); continue; }   // (written in place by a submission not done: which words, unknown)
             const bool whole = wb_whole_pages.get(pg) > D, diffed = wb_diff_pages.get(pg) > D;
             if (whole && diffed) { fail(5); continue; }   // (both pending: the fix's workgroups have no order between them)
-            if (whole && p->hi - p->lo <= kLateShadowPoolMax) late_shadow_pools.insert(p->lo);   // (its next write-backs: the diff pass)
+            static const uint64_t late_shadow_max = env_on("RX_VK_MIRROR_TIGHT") ? kLateShadowPoolMax : (64ull << 20);
+            if (whole && p->hi - p->lo <= late_shadow_max) late_shadow_pools.insert(p->lo);   // (its next write-backs: the diff pass)
             if (whole) {   // (from its snapshot: the pending copies' ranges, as they wrote them)
                 const auto sit = snap_pages.find((uint32_t)pg);
                 if (sit == snap_pages.end()) {
@@ -4070,8 +4091,15 @@ bool late_fix_build(Capture& c) {
         flush_mapped(c.alloc, c.nbytes);
     }
     for (auto& [pg, lp] : pages) {
-        late_pages[pg] = lp, late_built.push_back(pg);
-        (lp.stamp_key != UINT64_MAX ? st_lfx.fix_diff_pages : st_lfx.fix_whole_pages)++;
+        if (const auto it = late_pages.find(pg); it != late_pages.end()) {
+            for (const LateSlot& s : it->second.peers)
+                if (!s.fix_value || s.fix_value > mem_completed) lp.peers.push_back(s);
+            const LateSlot prev = static_cast<const LateSlot&>(it->second);
+            if (!prev.fix_value || prev.fix_value > mem_completed) lp.peers.push_back(prev);
+        }
+        late_pages[pg] = std::move(lp);
+        late_built.push_back(pg);
+        (late_pages[pg].stamp_key != UINT64_MAX ? st_lfx.fix_diff_pages : st_lfx.fix_whole_pages)++;
     }
     st_lf_fixed++, st_lf_pages += (int64_t)pages.size(), st_lf_fixes += (int64_t)(late_fixes.size() - late_built_mark);
     return true;
@@ -4093,7 +4121,16 @@ void late_fix_kept(bool kept, uint64_t value) {
         return;
     }
     late_fixes.resize(late_built_mark);
-    for (uint32_t pg : late_built) late_pages.erase(pg);
+    for (uint32_t pg : late_built) {
+        if (const auto it = late_pages.find(pg); it != late_pages.end()) {
+            if (!it->second.peers.empty()) {
+                static_cast<LateSlot&>(it->second) = it->second.peers.back();
+                it->second.peers.pop_back();
+            } else {
+                late_pages.erase(it);
+            }
+        }
+    }
     late_built.clear();
 }
 // (pools_mu held) a read on the CPU of a page in a capture's buffer whose late page has a fix: it reads what the GPU's copies
@@ -4113,8 +4150,20 @@ constexpr uint64_t kPartWaitGuard = 5000000000ull;   // (ns)
 void late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) {
     if (late_pages.empty()) return;
     const auto it = late_pages.find(page);
-    if (it == late_pages.end() || it->second.buffer != buffer || it->second.slot != slot) return;
-    LatePage& lp = it->second;
+    if (it == late_pages.end()) return;
+    LateSlot* target = nullptr;
+    size_t peer_idx = SIZE_MAX;
+    if (it->second.buffer == buffer && it->second.slot == slot) {
+        target = &it->second;
+    } else {
+        for (size_t i = 0; i < it->second.peers.size(); i++)
+            if (it->second.peers[i].buffer == buffer && it->second.peers[i].slot == slot) {
+                target = &it->second.peers[i], peer_idx = i;
+                break;
+            }
+    }
+    if (!target) return;
+    LateSlot& lp = *target;
     static uint64_t part_wait_failed = 0;   // (a part waited for past the guard is not waited for again)
     bool fixed = lp.fix_value && lp.fix_value <= mem_completed;   // (the buffer is as the fix left it)
     if (fixed) st_lfx.rd_fixed++;
@@ -4147,7 +4196,14 @@ void late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) {
         flush_mapped(lp.alloc, lp.nbytes);
     }
     st_lf_cpu_reads++;
-    late_pages.erase(it);
+    if (peer_idx != SIZE_MAX) {
+        it->second.peers.erase(it->second.peers.begin() + (ptrdiff_t)peer_idx);
+    } else if (!it->second.peers.empty()) {
+        static_cast<LateSlot&>(it->second) = it->second.peers.back();
+        it->second.peers.pop_back();
+    } else {
+        late_pages.erase(it);
+    }
 }
 // (pools_mu held) the stamps given back and the fixes known done, let go
 void late_fix_reap() {
@@ -4160,8 +4216,20 @@ void late_fix_reap() {
         destroy_buffer(dead_stamps.front().buf, dead_stamps.front().alloc);
         dead_stamps.pop_front();
     }
-    for (auto it = late_pages.begin(); it != late_pages.end();)
-        it = it->second.fix_value && it->second.fix_value <= mem_completed ? late_pages.erase(it) : std::next(it);
+    for (auto it = late_pages.begin(); it != late_pages.end();) {
+        std::erase_if(it->second.peers, [](const LateSlot& s) { return s.fix_value && s.fix_value <= mem_completed; });
+        if (it->second.fix_value && it->second.fix_value <= mem_completed) {
+            if (!it->second.peers.empty()) {
+                static_cast<LateSlot&>(it->second) = it->second.peers.back();
+                it->second.peers.pop_back();
+                ++it;
+            } else {
+                it = late_pages.erase(it);
+            }
+        } else {
+            ++it;
+        }
+    }
 }
 // (pools_mu held) the stamps' new blocks filled and the taken captures' fixes recorded, in the recording's uploads: right
 // before anything copies out of a capture's buffer on the GPU (mirror_sync, mirror_make) and before its write-back.
@@ -4180,28 +4248,34 @@ void late_fix_emit() {
     }
     stamp_unfilled.clear();
     if (!late_fixes.empty()) {
+        auto each_slot = [](LatePage& page_entry, auto&& fn) {
+            fn(static_cast<LateSlot&>(page_entry));
+            for (LateSlot& s : page_entry.peers) fn(s);
+        };
         // (each page's shadow and stamps still what its fixes read: else its fixes go, and it waits and is copied again, as before)
         bool all_gone = true;
         for (auto& [pg, lp] : late_pages) {
-            if (lp.fix_value) continue;
-            const auto pi = imported.find(lp.pool);
-            const Pool* p = pi != imported.end() ? &pi->second : nullptr;
-            bool ok = p && p->shadow == lp.shadow;
-            if (ok && lp.stamp_key != UINT64_MAX) {
-                const auto sb = stamp_blocks.find(lp.stamp_key);
-                ok = sb != stamp_blocks.end() && sb->second.buf == lp.stamp_buf && sb->second.shadow == lp.shadow;
-            }
-            if (ok) { all_gone = false; continue; }
-            for (size_t k = lp.first; k < lp.first + lp.n && k < late_fixes.size(); k++) late_fixes[k].count = 0;
-            lp.fix_value = UINT64_MAX;   // (marked: waited for below)
-            st_lf_moved++;
+            each_slot(lp, [&](LateSlot& s) {
+                if (s.fix_value) return;
+                const auto pi = imported.find(s.pool);
+                const Pool* p = pi != imported.end() ? &pi->second : nullptr;
+                bool ok = p && p->shadow == s.shadow;
+                if (ok && s.stamp_key != UINT64_MAX) {
+                    const auto sb = stamp_blocks.find(s.stamp_key);
+                    ok = sb != stamp_blocks.end() && sb->second.buf == s.stamp_buf && sb->second.shadow == s.shadow;
+                }
+                if (ok) { all_gone = false; return; }
+                for (size_t k = s.first; k < s.first + s.n && k < late_fixes.size(); k++) late_fixes[k].count = 0;
+                s.fix_value = UINT64_MAX;   // (marked: waited for below)
+                st_lf_moved++;
+            });
         }
         const uint64_t bytes = late_fixes.size() * sizeof(LateFix);
         LateFixTable* t = all_gone ? nullptr : late_fix_table_get(bytes);
         if (!t && !all_gone) {   // (no table free: what the fixes do, done by the wait, as before)
             st_lf_no_table++;
             for (auto& [pg, lp] : late_pages)
-                if (!lp.fix_value) lp.fix_value = UINT64_MAX;
+                each_slot(lp, [](LateSlot& s) { if (!s.fix_value) s.fix_value = UINT64_MAX; });
         }
         if (t) {
             memcpy(t->map, late_fixes.data(), bytes);
@@ -4218,25 +4292,43 @@ void late_fix_emit() {
             const uint32_t n = (uint32_t)late_fixes.size();
             vkCmdDispatch(up, std::min<uint32_t>(n, 65535u), (n + 65534u) / 65535u, 1);
             for (auto& [pg, lp] : late_pages)
-                if (!lp.fix_value) {
-                    lp.fix_value = mem_rec_value, lp.fix_map = (LateFix*)t->map + lp.first;
-                    lp.fix_alloc = t->alloc, lp.fix_part = mem_rec_part.load(), lp.fix_end = (lp.first + lp.n) * sizeof(LateFix);
-                    if (!snap_pages.empty())   // (its snapshot's slot read by this recording: not given back before it is done)
-                        if (const auto sp = snap_pages.find(pg); sp != snap_pages.end()) sp->second.used = std::max(sp->second.used, mem_rec_value);
-                    for (auto& [g, cb] : cap_bufs)   // (its buffer kept until this recording is done: it writes there)
-                        if (cb.buffer == lp.buffer && cb.value == lp.cap_value) cb.last_use = std::max(cb.last_use, mem_rec_value);
-                }
+                each_slot(lp, [&](LateSlot& s) {
+                    if (!s.fix_value) {
+                        s.fix_value = mem_rec_value, s.fix_map = (LateFix*)t->map + s.first;
+                        s.fix_alloc = t->alloc, s.fix_part = mem_rec_part.load(), s.fix_end = (s.first + s.n) * sizeof(LateFix);
+                        if (!snap_pages.empty())   // (its snapshot's slot read by this recording: not given back before it is done)
+                            if (const auto sp = snap_pages.find(pg); sp != snap_pages.end()) sp->second.used = std::max(sp->second.used, mem_rec_value);
+                        for (auto& [g, cb] : cap_bufs)   // (its buffer kept until this recording is done: it writes there)
+                            if (cb.buffer == s.buffer && cb.value == s.cap_value) cb.last_use = std::max(cb.last_use, mem_rec_value);
+                    }
+                });
         }
         uint64_t v = 0;   // (the pages whose fixes went: the wait and the copy, as before)
-        for (const auto& [pg, lp] : late_pages)
-            if (lp.fix_value == UINT64_MAX) v = std::max(v, lp.late_value);
+        for (auto& [pg, lp] : late_pages)
+            each_slot(lp, [&](const LateSlot& s) { if (s.fix_value == UINT64_MAX) v = std::max(v, s.late_value); });
         if (v) {
             vk_timeline_wait(v);
             for (auto it = late_pages.begin(); it != late_pages.end();) {
-                if (it->second.fix_value != UINT64_MAX) { ++it; continue; }
-                guarded_copy(it->second.slot, (uint8_t*)host->guest_base() + ((uint64_t)it->first << kPageShift), 4096);
-                flush_mapped(it->second.alloc, it->second.nbytes);
-                it = late_pages.erase(it);
+                for (size_t i = 0; i < it->second.peers.size();) {
+                    LateSlot& s = it->second.peers[i];
+                    if (s.fix_value != UINT64_MAX) { ++i; continue; }
+                    guarded_copy(s.slot, (uint8_t*)host->guest_base() + ((uint64_t)it->first << kPageShift), 4096);
+                    flush_mapped(s.alloc, s.nbytes);
+                    it->second.peers.erase(it->second.peers.begin() + (ptrdiff_t)i);
+                }
+                if (it->second.fix_value == UINT64_MAX) {
+                    guarded_copy(it->second.slot, (uint8_t*)host->guest_base() + ((uint64_t)it->first << kPageShift), 4096);
+                    flush_mapped(it->second.alloc, it->second.nbytes);
+                    if (!it->second.peers.empty()) {
+                        static_cast<LateSlot&>(it->second) = it->second.peers.back();
+                        it->second.peers.pop_back();
+                        ++it;
+                    } else {
+                        it = late_pages.erase(it);
+                    }
+                } else {
+                    ++it;
+                }
             }
         }
         late_fixes.clear();
@@ -4565,6 +4657,7 @@ namespace {
 /// pools_mu held.
 Pool* pool_cache[4096];   // (by 64 KB page: the pools buffer bindings hit lately)
 std::atomic<uint64_t> pools_gen{1};   // (bumped when a pool leaves the table: the recording threads' caches go stale)
+void pools_gen_bump() { pools_gen.fetch_add(1, std::memory_order_relaxed); }
 struct TlPool {
     Pool* p;
     uint64_t gen;
@@ -6419,7 +6512,7 @@ void publish_cap_ranges() {
         if (pool.mstate == Pool::MIRROR_ON || pool.was_mirrored) v.push_back({pool.lo, pool.hi});
     std::lock_guard lk(cap_ranges_mu);
     cap_ranges.swap(v);
-    cap_ranges_ver++;
+    cap_ranges_ver++, pools_gen_bump();
 }
 // (EvilOOT, 11-07) the game's own memory pool holding a GPU address (below 1 TB, where the address is the guest's), not the
 // import that happens to cover it: imports are 16 MB chunks around what was bound, and since upstream 1c7c9c7 only around
@@ -6503,9 +6596,7 @@ uint64_t gpu_pool_piece(uint64_t gpu, uint64_t n, bool& in_pool) {
 }
 
 // (pools leaving, a mirror made, or the next submission: a remembered read binding is looked up again)
-uint64_t gpu_bind_stamp() {
-    return pools_gen.load(std::memory_order_relaxed) ^ (mirror_epoch * 0x9E3779B97F4A7C15ull);
-}
+uint64_t gpu_bind_stamp() { return pools_gen.load(std::memory_order_relaxed) ^ (mirror_epoch * 0x9E3779B97F4A7C15ull); }
 
 uint32_t bind_slot(uint64_t guest, uint64_t size) {
     // (a page-aligned range's low bits are zero: fold the rest in, or every one of them lands in one slot)

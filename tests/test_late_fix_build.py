@@ -351,12 +351,22 @@ int main() {
         CHECK(stamp_blocks.begin()->second.since == 21);
         CHECK(!build(c, 19) && fell(4) == 1);
         CHECK(build(c, 20) && late_fixes.size() == 1 && late_fixes[0].after == 20);
-        // (e) the page again before that fix is recorded (fix_value 0): one entry a page, so this capture waits
+        // (e) the page again in the SAME capture buffer slot before that fix is recorded (fix_value 0): no workgroup order on one dst, so it waits
         Capture again = cap({(uint32_t)pg});
         CHECK(!build(again, 20) && fell(2) == 1 && late_fixes.size() == 1);
         CHECK(late_pages.size() == 1 && late_pages[(uint32_t)pg].fix_value == 0);
+        // (e2) a second capture in a DIFFERENT capture buffer touching the same late page before late_fix_emit (e.g. exposure page across a submit + signal burst):
+        // disjoint dst slots, so both build without a GPU wait and both slots stay tracked
+        static uint8_t cap_mem2[4096];
+        Capture burst = cap({(uint32_t)pg});
+        burst.buffer = kCapBuf + 1, burst.map = cap_mem2;
+        CHECK(build(burst, 20) && fell(2) == 1 && late_fixes.size() == 2);
+        CHECK(late_fixes[1].dst == ((uint64_t)(kCapBuf + 1) << 32) && late_pages.size() == 1);
+        late_pages.clear(), late_fixes.resize(1);
+        Capture first = cap({(uint32_t)pg});
+        CHECK(build(first, 20) && late_pages.size() == 1);
         late_pages[(uint32_t)pg].fix_value = 30;          // (recorded by late_fix_emit)
-        CHECK(build(again, 20) && late_fixes.size() == 2 && late_pages[(uint32_t)pg].fix_value == 0);
+        CHECK(build(again, 20) && late_fixes.size() == 3 && late_pages[(uint32_t)pg].fix_value == 0);
     }
     // (f) a whole copy and a diff both pending: no order between their fixes, so it waits; nothing made for it
     reset();

@@ -4298,12 +4298,13 @@ void ub_snap_check(UbSnap* memo, bool hit, uint64_t addr, uint8_t* dst, uint64_t
 // on Intel and integrated GPUs without VRAM mirrors: ub_snapshot_wanted) and RX_VK_UB_CUR_ONLY
 int ubo_memo_mode() {
     static const int mode = [] {
-        const int v = env_on("HL_UBO_MEMO_CHECK") ? 2 : env_on("HL_UBO_MEMO") ? 1 : 0;
+        const int v = env_on("HL_UBO_MEMO_CHECK") ? 2 : env_on_or("HL_UBO_MEMO", 1) ? 1 : 0;
         if (!v) return 0;
-        // (RX_VK_CAP_ONLY_GPU is on by default, vk_memory.cpp cap_only_gpu: the memo runs only where it is set to 0)
+        // (RX_VK_CAP_ONLY_GPU=2 counts every left-out binding; with 1 (the default), cap_ranges_ver is mixed into gpu_bind_stamp)
         const char* cap = getenv("RX_VK_CAP_ONLY_GPU");
-        if (ledger_on() || !cap || !env_value_off(cap) || ub_snapshot_wanted() || env_on("RX_VK_UB_CUR_ONLY")) {
-            logf("hl ubo memo: left off (RX_VK_LEDGER, RX_VK_CAP_ONLY_GPU, RX_VK_UB_SNAPSHOT or RX_VK_UB_CUR_ONLY is on)");
+        const bool cap_counting = cap && atoi(cap) == 2;
+        if (ledger_on() || cap_counting || ub_snapshot_wanted() || env_on("RX_VK_UB_CUR_ONLY")) {
+            logf("hl ubo memo: left off (RX_VK_LEDGER, RX_VK_CAP_ONLY_GPU=2, RX_VK_UB_SNAPSHOT or RX_VK_UB_CUR_ONLY is on)");
             return 0;
         }
         logf("hl ubo memo: the uniform slots' answers kept while the pools, the update list and the segment stand%s (HL_UBO_MEMO=1)",
@@ -4553,6 +4554,7 @@ struct DescWriter {
 TLS_OBJECT(dw, DescWriter)
 TLS_OBJECT(draw_sampled, std::vector<const Texture*>)   // (the textures the descriptors being built sample or store)
 TLS_OBJECT(gfx_sampled, std::vector<const Texture*>)    // (the last draw's: kept while its descriptors are reused)
+thread_local uint64_t gfx_sampled_gen = 1;
 
 /// Fills dw with the program's descriptors for the bound state (bindings in Eden's order). Storage the program
 /// writes is noted: textures it stores into are GPU-written, buffers it stores into are stamped (vk_memory.cpp).
@@ -4778,6 +4780,7 @@ struct TexSlot {
 constexpr size_t kTexWays = 4;   // (the handles kept a slot)
 struct ProgSlots {
     uint64_t key = 0;
+    size_t ntex = 0;
     std::vector<TexSlot> tex;
 };
 TLS_OBJECT(prog_slots, std::unordered_map<const Program*, ProgSlots>)
@@ -4881,6 +4884,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
     desc_samp_seen = sampler_registrations_generation();   // (so one registered during the build still forces the next rebuild)
     desc_destroy_seen = texture_destroy_generation();      // (an eviction retires views behind the slots' backs: it bumps only this)
     draw_sampled().clear();
+    ++gfx_sampled_gen;
     dump_written().clear();
     dump_inputs().clear();
     // (hookshot) how many of each the program has: its own, the same at every build. Counted once and kept with the program
@@ -4906,15 +4910,33 @@ void build_descriptors(const NvnState& s, const Program& p) {
     }
     out.bufs.reserve(nbuf), out.imgs.reserve(nimg), out.views.reserve(nview);   // (stable pointers below)
     static const bool no_slot_cache = env_on("RX_VK_NO_SLOT_CACHE");
+    static const bool samp_cache_enabled = !getenv("RX_VK_SAMPLER_CACHE") || atoi(getenv("RX_VK_SAMPLER_CACHE")) != 0;
+    const bool use_slot_cache = !no_slot_cache && samp_cache_enabled &&
+                                !sampler_book.watching.load(std::memory_order_relaxed) &&
+                                !null_tex_kinds() && !dump_on() && !log_img_wanted(p.key) &&
+                                !(watch_prog() && p.key == watch_prog());
     TexSlot* slots = nullptr;
-    if (!no_slot_cache && ntex) {
+    if (use_slot_cache) {
         auto& table = prog_slots();
         ProgSlots& ps = table[&p];
-        if (ps.key != p.key || ps.tex.size() != ntex * kTexWays) ps.key = p.key, ps.tex.assign(ntex * kTexWays, TexSlot{});
-        slots = ps.tex.data();
+        if (ps.key != p.key) {
+            size_t nt = ntex;
+            if (!nt) {
+                for (const Stage& st : p.stages)
+                    for (const auto& d : st.info.texture_descriptors) nt += d.count;
+            }
+            ps.key = p.key;
+            ps.ntex = nt;
+            ps.tex.assign(nt * kTexWays, TexSlot{});
+        }
+        if (ps.ntex) slots = ps.tex.data();
     }
     size_t tslot = 0;
-    const uint64_t dgen_now = slots ? texture_destroy_generation() : 0;
+    const uint64_t dgen_now = slots ? desc_destroy_seen : 0;
+    const uint32_t sgen_now = slots ? (uint32_t)desc_samp_seen ^ (uint32_t)(desc_samp_seen >> 32) ^
+                                      ((uint32_t)sampler_book.retired_gen.load(std::memory_order_relaxed) * 0x9E3779B1u)
+                                    : 0;
+    const uint32_t tepoch_now = slots ? texture_epoch() : 0;
     FINE_N(FC_DESCS, (int64_t)(nbuf + nimg + nview));
     uint32_t binding = 0;
     auto write = [&](VkDescriptorType type, uint32_t count) {
@@ -5233,6 +5255,46 @@ void build_descriptors(const NvnState& s, const Program& p) {
                                         : (st.vk_stage == VK_SHADER_STAGE_FRAGMENT_BIT && handle_is_storage_pointer(info, d, k))
                                             ? 0u : handle_of(s, st, d, k);
                 desc_fp_note(handle);   // (Descriptor reuse)
+                TexSlot* const way = slots ? &slots[tslot * kTexWays] : nullptr;
+                tslot++;
+                if (way && handle) {
+                    const uint32_t ver = texture_slot_version((int)(handle & 0xFFFFF));
+                    TexSlot* hit = nullptr;
+                    for (size_t w_i = 0; w_i < kTexWays; w_i++) {
+                        TexSlot& e = way[w_i];
+                        if (!e.valid) break;
+                        if (e.handle == handle) {
+                            if (e.version == ver && e.samp_version == sgen_now && e.destroy_gen == dgen_now &&
+                                (!e.tex || e.tex->uploaded))
+                                hit = &e;
+                            break;
+                        }
+                    }
+                    if (hit) {
+                        Texture* tex = hit->tex;
+                        if (tex && hit->tex_epoch != tepoch_now) {
+                            if (!texture_touch_quick(tex, true)) {
+                                ParLock lk;
+                                texture_touch(tex, true);
+                            }
+                            hit->tex_epoch = tepoch_now;
+                        }
+                        if (is_table && k + 1 == d.count && hit->view) {
+                            static std::atomic<bool> told{false};
+                            if (!told.exchange(true))
+                                logf("vk: handle table: last element %u of program %016llx names texture #%u: the table may have more "
+                                     "entries than the array, and those take this texture (said once)", k, (unsigned long long)p.key,
+                                     tex ? tex->id : 0);
+                        }
+                        if (hit->view && tex && trace_tex_wanted(tex)) trace_tex_hit = tex;
+                        if (hit->view && tex && tex->gpu_written) draw_sampled().push_back(tex);
+                        VkImageView out_view = hit->view;
+                        if (!out_view) out_view = dummies.view[(int)vt], st_dummy_textures += 1;
+                        out.imgs.push_back({hit->sampler, out_view, VK_IMAGE_LAYOUT_GENERAL});
+                        if (is_table) prev_handle = handle, prev_view = hit->view, prev_tex = tex, have_prev = true;
+                        continue;
+                    }
+                }
                 Texture* tex = nullptr;
                 VkImageView view = VK_NULL_HANDLE;
                 if (is_table && have_prev && handle == prev_handle) {   // (a table repeats entries: unused ones are 0)
@@ -5287,10 +5349,23 @@ void build_descriptors(const NvnState& s, const Program& p) {
                                tex ? tex->width : 0, tex ? tex->height : 0, tex ? tex->layers : 0, tex ? (void*)tex->image : nullptr,
                                (void*)view, view ? "" : " (dummy)");
                 if (view && tex && tex->gpu_written) draw_sampled().push_back(tex);
+                const VkImageView raw_view = view;
                 if (!view) view = dummies.view[(int)vt], st_dummy_textures += handle != 0;
                 // (an image of one level: no anisotropy of the row's, sampler_make)
-                out.imgs.push_back({sampler_for((int)(handle >> 20), d.is_depth, tex && tex->levels <= 1), view,
-                                    VK_IMAGE_LAYOUT_GENERAL});
+                const VkSampler samp = sampler_for((int)(handle >> 20), d.is_depth, tex && tex->levels <= 1);
+                if (way && handle && samp && (!tex || tex->uploaded)) {
+                    const uint32_t ver = texture_slot_version((int)(handle & 0xFFFFF));
+                    size_t put = kTexWays;
+                    for (size_t w_i = 0; w_i < kTexWays; w_i++) {
+                        if (!way[w_i].valid || way[w_i].handle == handle) { put = w_i; break; }
+                    }
+                    if (put == kTexWays) {
+                        for (size_t w_i = kTexWays - 1; w_i > 0; w_i--) way[w_i] = way[w_i - 1];
+                        put = 0;
+                    }
+                    way[put] = {handle, ver, sgen_now, tepoch_now, dgen_now, raw_view, tex, samp, true};
+                }
+                out.imgs.push_back({samp, view, VK_IMAGE_LAYOUT_GENERAL});
             }
             w.pImageInfo = &out.imgs[first];
             out.writes.push_back(w);
@@ -6817,12 +6892,25 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
     for (int i = 0; i < at.n; i++)
         if (at.color[i] && target_write_mask(p, s, i)) writes |= (uint16_t)(1u << i);
     if (at.depth && s.ds.dw) writes |= 1u << 8;
-    samples = 0;
-    for (const Texture* t : gfx_sampled()) {
-        if (!t) continue;
-        for (int i = 0; i < at.n; ++i)
-            if (at.color[i] == t) samples |= (uint16_t)(1u << i);
-        if (at.depth == t) samples |= 1u << 8;
+    const auto& sampled_list = gfx_sampled();
+    if (sampled_list.empty()) {
+        samples = 0;
+    } else {
+        struct HazardMemo { uint64_t sgen = 0, rt = ~0ull, dgen = ~0ull; uint16_t mask = 0; };
+        static thread_local HazardMemo memo;
+        const uint64_t dgen = texture_destroy_generation();
+        if (s.rt_serial != ~0ull && memo.sgen == gfx_sampled_gen && memo.rt == s.rt_serial && memo.dgen == dgen) {
+            samples = memo.mask;
+        } else {
+            samples = 0;
+            for (const Texture* t : sampled_list) {
+                if (!t) continue;
+                for (int i = 0; i < at.n; ++i)
+                    if (at.color[i] == t) samples |= (uint16_t)(1u << i);
+                if (at.depth == t) samples |= 1u << 8;
+            }
+            memo = {gfx_sampled_gen, s.rt_serial, dgen, samples};
+        }
     }
     const uint16_t feedback = samples & writes;
     static std::atomic<int> self_logged{0};
@@ -7002,6 +7090,7 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
     r.ub_snap_epoch = ++ub_snap_epochs;   // (the uniform copies of the slot's last recording are no longer given out)
     cur = &r;
     pass() = Pass{};
+    ++gfx_sampled_gen;
     work_since_barrier = false;
     bound().reset();
     descriptors_disturbed();

@@ -302,7 +302,7 @@ def main():
 
     cap_structs = (block(mem_src, "struct CapBuf {", "gpu/vk/vk_memory.cpp") + ";\n" +
                    block(mem_src, "struct FreeBuf {", "gpu/vk/vk_memory.cpp") + ";\n" +
-                   "thread_local uint64_t cap_last_fit_ms = 0;\n")
+                   "thread_local uint64_t cap_last_fit_ms = 0, cap_retire_fit_ms = 0;\n")
 
     src = (FIXTURE
            .replace("/*CREATE_BUFFER_CACHED_BODY*/", cbc_body)
