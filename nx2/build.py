@@ -1193,6 +1193,7 @@ WRITE_TRACK = ["-DA64_WRITE_TRACK"]
 # A64_MARK_BITMAP); the host's own marks stay. On by default; RX_MARK_BITMAP=0 builds the lifted game marking every page
 # it stores to, as before
 MARK_BITMAP = [] if os.environ.get("RX_MARK_BITMAP", "").strip().lower() in ("0", "off", "false", "no") else ["-DA64_MARK_BITMAP"]
+DIRTY_L2 = ["-DA64_DIRTY_L2"]
 
 # (hookshot) the host CPU the lifted game and the runtime are built for: x86-64-v3 (AVX2, FMA, BMI1/2, LZCNT,
 # MOVBE; Haswell and Zen 1 on). With FMA the FPX1 fast paths cover double-precision FMA (RECOMP_FPX_FMA64; it took
@@ -1244,7 +1245,7 @@ def flags(gen, rt64, opt, polls):
         "-ffunction-sections", "-mllvm", "-capture-tracking-max-uses-to-explore=5000",
         # (a compiler's peak memory ~10% lower on a lifted chunk and on a hot piece, clang 23; the lifted code runs as fast)
         "-Xclang", "-disable-lifetime-markers"] + \
-        (["-DA64_POLLING"] if polls else []) + WRITE_TRACK + MARK_BITMAP
+        (["-DA64_POLLING"] if polls else []) + WRITE_TRACK + MARK_BITMAP + DIRTY_L2
 
 
 # HOOKSHOT_LIGHT_PASSES (on by default; 0 turns it off): ordinary lifted chunks compile at -O1 without its module passes (the
@@ -1961,7 +1962,7 @@ def main():
     # from elsewhere (FFmpeg, dav1d, the system's) is in extras, as before
     host_fl = target() + CPU + (["-I" + POSIX, "-D_GNU_SOURCE"] if LINUX else []) + \
         ["-I" + HOST, "-I" + rt64, "-I" + gen, "-I" + os.path.join(NATIVE, "include"), "-Wno-everything", "-O2", "-g0", "-mcx16",
-         "-DA64_POLLING"] + WRITE_TRACK + \
+         "-DA64_POLLING"] + WRITE_TRACK + DIRTY_L2 + \
         (TRACY_FLAGS + ["-DTRACY_EXPORTS"] if TRACY else [])
     # (each host file's key: the headers its last compile read (its depfile, renderer_deps) under these folders, the native
     # engine's C surface (hl/c, what host/hl_*.c include) among them; every header there when it has none yet)
