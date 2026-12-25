@@ -3016,7 +3016,6 @@ uint64_t ledger_id_pipeline(const Program& p, const NvnState& s, const Targets& 
 
 bool predicted_key(uint64_t key);   // (the predicted pipelines' keys, below)
 void predicted_use(int how);
-void pipeline_retire_replaced(VkPipeline pipe);
 PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, const uint8_t color_types[8]) {
     // the key: what is baked into it (the rest is dynamic state)
     // (hookshot: and which variant: p.key is the same for all the variants of a program by its textures' types, and a draw of

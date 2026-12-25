@@ -7792,4 +7792,11 @@ void menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uin
     ui::record_to(cmd, image, view, w, h);
 }
 
+std::pair<uint32_t, uint32_t> menu_shown_output_pair() {
+    const Out o = shown_output();
+    return {o.w, o.h};
+}
+
+void menu_game_size_out(float scale, uint32_t& w, uint32_t& h) { game_size(scale, w, h); }
+
 } // namespace mkwvk
