@@ -47,6 +47,7 @@ import nso2  # noqa: F401
 import insn
 import fastvec
 import guest_locals
+import mark_locals
 import lift_fixes
 import suyu_rt_fixes
 import poll
@@ -74,6 +75,7 @@ insn.install()
 fastvec.install()
 guest_locals.install()
 guest_locals.install_plain()
+mark_locals.install()
 lift_fixes.install()
 suyu_rt_fixes.install()
 poll.install()

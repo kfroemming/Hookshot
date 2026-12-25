@@ -30,6 +30,9 @@ import build_jobs   # (the workers the build was asked for)
 
 import a64_lift
 import lifted_c
+import mark_locals
+
+mark_locals.install()
 
 FILE = "chunks.txt"
 
