@@ -8,6 +8,7 @@
 #include "vk_state.h"
 
 namespace mkwvk {
+struct Program;
 /// Something other than the draw path pushed or bound descriptors in the recording (its next push is whole)
 void descriptors_disturbed();
 

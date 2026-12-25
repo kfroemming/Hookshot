@@ -6,6 +6,7 @@ megamorphic dispatch benchmark.
 """
 import argparse
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -18,11 +19,15 @@ sys.path[:0] = [os.path.join(ROOT, "nx2"), os.path.join(ROOT, "third_party", "a6
 import rtgen  # noqa: E402
 
 HARNESS = r"""
+#define _CRT_SECURE_NO_WARNINGS 1
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 static uint64_t now_ns(void) {
 #if defined(_WIN32)
@@ -159,7 +164,9 @@ def main():
         import toolchain
         flags = (toolchain.native_target(host=True) + toolchain.native_link(host=True)) if (
             os.name == "nt" and "clang" in os.path.basename(cc).lower() and toolchain.mingw(host=True)) else []
-        subprocess.run([cc] + flags + ["-O2", "-I" + rt, "-I" + tmp, hpath, os.path.join(rt, "a64_rt.c"), "-o", exe],
+        if platform.machine().lower() in ("x86_64", "amd64"):
+            flags = flags + ["-mcx16"]
+        subprocess.run([cc] + flags + ["-O2", "-D_CRT_SECURE_NO_WARNINGS", "-I" + rt, "-I" + tmp, hpath, os.path.join(rt, "a64_rt.c"), "-o", exe],
                        check=True)
         r = subprocess.run([exe], check=True, capture_output=True, text=True)
         print(r.stdout.strip())

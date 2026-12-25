@@ -3016,6 +3016,7 @@ uint64_t ledger_id_pipeline(const Program& p, const NvnState& s, const Targets& 
 
 bool predicted_key(uint64_t key);   // (the predicted pipelines' keys, below)
 void predicted_use(int how);
+void pipeline_retire_replaced(VkPipeline pipe);
 PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, const uint8_t color_types[8]) {
     // the key: what is baked into it (the rest is dynamic state)
     // (hookshot: and which variant: p.key is the same for all the variants of a program by its textures' types, and a draw of
@@ -4918,6 +4919,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
     TexSlot* slots = nullptr;
     if (use_slot_cache) {
         auto& table = prog_slots();
+        if (table.size() > 8192) table.clear();
         ProgSlots& ps = table[&p];
         if (ps.key != p.key) {
             size_t nt = ntex;
@@ -6896,10 +6898,11 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
     if (sampled_list.empty()) {
         samples = 0;
     } else {
-        struct HazardMemo { uint64_t sgen = 0, rt = ~0ull, dgen = ~0ull; uint16_t mask = 0; };
+        struct HazardMemo { VkCommandBuffer cmd = VK_NULL_HANDLE; uint64_t rval = ~0ull, sgen = 0, rt = ~0ull, dgen = ~0ull; uint16_t mask = 0; };
         static thread_local HazardMemo memo;
         const uint64_t dgen = texture_destroy_generation();
-        if (s.rt_serial != ~0ull && memo.sgen == gfx_sampled_gen && memo.rt == s.rt_serial && memo.dgen == dgen) {
+        if (s.rt_serial != ~0ull && memo.cmd == cmd && memo.rval == rec_value &&
+            memo.sgen == gfx_sampled_gen && memo.rt == s.rt_serial && memo.dgen == dgen) {
             samples = memo.mask;
         } else {
             samples = 0;
@@ -6909,7 +6912,7 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
                     if (at.color[i] == t) samples |= (uint16_t)(1u << i);
                 if (at.depth == t) samples |= 1u << 8;
             }
-            memo = {gfx_sampled_gen, s.rt_serial, dgen, samples};
+            memo = {cmd, rec_value, gfx_sampled_gen, s.rt_serial, dgen, samples};
         }
     }
     const uint16_t feedback = samples & writes;
@@ -7090,7 +7093,6 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
     r.ub_snap_epoch = ++ub_snap_epochs;   // (the uniform copies of the slot's last recording are no longer given out)
     cur = &r;
     pass() = Pass{};
-    ++gfx_sampled_gen;
     work_since_barrier = false;
     bound().reset();
     descriptors_disturbed();
@@ -7102,7 +7104,6 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
             handle_hits().clear();
             for (ViewFast& f : view_fast()) f.key = ~0ull;   // (the front cache holds what the map held)
         }
-        if (prog_slots().size() > 8192) prog_slots().clear();
     }
     for (auto& row : bank_cache())
         for (BankCache& c : row) c = BankCache{}, c.at = UINT64_MAX;

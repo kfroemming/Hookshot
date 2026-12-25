@@ -22,6 +22,8 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from srccut import between, block  # noqa: E402
 
+RUN_ALL_SKIP = {"windows": "POSIX pthreads fixture: checked on Linux"}
+
 ROOT = Path(__file__).resolve().parents[1]
 ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "hookshot_env.h")
 

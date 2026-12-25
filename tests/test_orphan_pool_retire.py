@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 FIXTURE = r"""
+#define _CRT_SECURE_NO_WARNINGS 1
 #include <algorithm>
 #include <array>
 #include <atomic>
