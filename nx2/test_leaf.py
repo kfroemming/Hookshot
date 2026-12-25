@@ -46,6 +46,7 @@ import kit
 import nso2  # noqa: F401
 import insn
 import fastvec
+import vecfp
 import guest_locals
 import mark_locals
 import lift_fixes
@@ -73,6 +74,7 @@ RUN_ALL_SKIP = {
 # lift turn them off)
 insn.install()
 fastvec.install()
+vecfp.install()
 guest_locals.install()
 guest_locals.install_plain()
 mark_locals.install()

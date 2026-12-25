@@ -49,7 +49,7 @@ MG_PLAIN = re.compile(
     r"recomp_(?:fixed_to_fp|fp_to_fixed|fp_to_int|fp_estimate|umulh|smulh|aes_sbox)|"
     r"a64_(?:vset64|vset128|vset_lo|vst16|vst_lo64|fcmp32|fcmp64|fcmp32k|fcmp64k|vfcmp|"
     r"vld16|vld8|vdup|vdup_gpr|tbl1|tbln|tbx|vmov16|vand16|vbic16|vorr16|vorn16|veor16|"
-    r"vbsl16|vbit16|vbif16|vmovi16|vins|vumov|vsmov|vzip1|vzip2|vuzp1|vuzp2|vtrn1|vtrn2|"
+    r"vbsl16|vbit16|vbif16|vmovi16|vins|vins_gpr|vins_elem|vumov|vsmov|vzip1|vzip2|vuzp1|vuzp2|vtrn1|vtrn2|"
     r"vrev16|vrev32|vrev64|vadd|vsub|vmul|vcmp|vshl|vshr|vfabs|vfneg)|"
     r"A64_EXT(?:8|16)|a64_nat_(?:fp_to_int|fixed_to_fp)|a64_v?fpx_\w+)\Z"
 )

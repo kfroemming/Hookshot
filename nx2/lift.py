@@ -31,6 +31,7 @@ import kit
 import nso2  # noqa: F401  (DT_RELR)
 import insn
 import fastvec   # (hookshot) TBL/EXT, vector loads, DUP and FMUL by element as single vector instructions
+import vecfp     # (hookshot) FMLA/FMLS, FMUL 2S, FMAX/FMIN, XMM logicals/shuffles/LD1 and scalar CLZ/REV
 import oot_patches   # (hookshot) the game's patches: asked which functions they change (nx2/guest_locals.py)
 import guest_locals as local_regs   # (hookshot) registers and flags as C locals (A64_LOCAL_REGS, A64_LOCAL_FLAGS): nx2/guest_locals.py
 import mark_locals   # (hookshot) page-mark coalescing on localized functions and fastvec helpers
@@ -54,6 +55,7 @@ import a64_rtgen
 
 insn.install()
 fastvec.install()   # (around the kit's vectorize_fpx, op_text and fpx_header)
+vecfp.install()     # (after fastvec's, before fpxkeep's)
 local_regs.install(oot_patches.touches)   # (around the kit's emit_function, its fast float regions' too, and localize_regs; the defaults; the patches asked)
 local_regs.install_plain()   # (around those: the functions the patches name keep the kit's context-flag text)
 mark_locals.install()
