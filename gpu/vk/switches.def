@@ -151,7 +151,7 @@ SW(HOS_NOACCESS_RAM, attempt, bool, "off", "=1 keeps guest RAM that is not in us
 SW(HOS_NO_DAV1D, kill, bool, "dav1d decodes the game's AV1 movies", "=1 skips dav1d, so AV1 movies decode through Media Foundation instead.")
 SW(HOS_NO_HANDOFF, kill, bool, "hand-off on: a signalled waiter is owed the mutex", "Any thread may take a mutex a condition variable's woken waiter is owed, as before.")
 SW(HOS_NO_MOVIES, kill, bool, "movies found and played", "The game's .webm movies are reported not found and the game goes on without them.")
-SW(HOS_NO_OBJ_CACHE, kill, bool, "per-thread 1024-entry object cache on", "Every sync object lookup goes to the table instead of the per-thread cache.")
+SW(HOS_NO_OBJ_CACHE, kill, bool, "per-thread 4096-entry 4-way object cache on", "Every sync object lookup goes to the table instead of the per-thread cache.")
 SW(HOS_NO_PACING, kill, bool, "pacing on", "The texture acquire never waits for the next frame's time: no frame pacing.")
 SW(HOS_NO_PRIORITIES, kill, bool, "Windows: boosted threads get above-normal or highest priority", "=1 leaves boosted host threads at normal priority.")
 SW(HOS_NO_RENDERER_WAIT, kill, bool, "the game's first GPU work waits for the renderer", "Non-zero skips the wait for the renderer before the game's first GPU work, as before lighting-fix.")

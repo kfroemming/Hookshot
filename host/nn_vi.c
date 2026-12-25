@@ -472,17 +472,16 @@ static void realtime_step(int64_t now) {
     hos_scene_rgba16f = rx_option(HOS_OPT_HDR_TONEMAP, 0) != 0;
     {   /* (the Insert menu's Resolution: the fixed path's scale in 1/10000, live; HOS_RES_SCALE
            below stays over it) */
+        static int env_scale = -1;
+        if (env_scale < 0) {
+            const char *e = getenv("HOS_RES_SCALE");
+            env_scale = e != NULL;
+            if (e) { float v = (float)atof(e); memcpy((void *)&hos_fixed_scale_bits, &v, 4); }
+        }
         const int scale = rx_option(3, 0);
-        if (scale > 0 && !getenv("HOS_RES_SCALE")) {
+        if (scale > 0 && !env_scale) {
             const float v = scale / 10000.0f;
             memcpy((void *)&hos_fixed_scale_bits, &v, 4);
-        }
-    }
-    {
-        static int read_scale;
-        if (!read_scale) {
-            read_scale = 1;
-            if (getenv("HOS_RES_SCALE")) { float v = (float)atof(getenv("HOS_RES_SCALE")); memcpy((void *)&hos_fixed_scale_bits, &v, 4); }
         }
     }
     {   /* HOS_RES_LOG=1: the 3D's scale every 300 presents. +0xe20: flags (bit 3: 0.75, bit 4: 0.5 in place of the scale),
